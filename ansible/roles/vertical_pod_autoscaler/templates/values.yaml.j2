@@ -1,0 +1,40 @@
+# roles/vertical_pod_autoscaler: the Vertical Pod Autoscaler recommender, read-only. See the role's README.md.
+
+# Recommender only. The admission controller would rewrite the requests of new pods, the
+# updater would evict running ones; both are left off so the VPA is advice, not an actor.
+admissionController:
+  enabled: false
+
+updater:
+  enabled: false
+
+recommender:
+  enabled: true
+
+  replicas: 1
+
+  podDisruptionBudget:
+    enabled: false
+
+  logLevel: 2
+
+  resources: {{ vpa_recommender_resources | default({}) | to_json }}
+
+  # Tuning of what the recommender suggests: minimum values below which it never goes, the
+  # percentile of observed usage it aims at, a safety margin on top, and how much history it
+  # keeps (aggregation interval times count). The memory saver keeps its own footprint small by
+  # tracking only pods that have a VPA object.
+  extraArgs:
+    - --memory-saver=false
+    - --pod-recommendation-min-memory-mb=250
+    - --pod-recommendation-min-cpu-millicores=25
+    - --target-cpu-percentile=0.9
+    - --target-memory-percentile=0.9
+    - --recommendation-margin-fraction=0.15
+    - --memory-aggregation-interval=24h
+    - --memory-aggregation-interval-count=8
+
+# `keep: true`: removing the release leaves the CRDs, and with them every VPA object.
+crds:
+  enabled: true
+  keep: true

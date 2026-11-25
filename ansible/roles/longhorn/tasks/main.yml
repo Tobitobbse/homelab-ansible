@@ -1,0 +1,138 @@
+# roles/longhorn: Longhorn through helm_release, its settings read back from the cluster after the install. See the role's README.md.
+
+# One play variable names the cluster, one names its credentials. If they disagree, one
+# cluster's manifests would be filed under another's name.
+- name: Check that target_cluster and target_kubeconfig name the same cluster
+  ansible.builtin.assert:
+    that:
+      - target_cluster in cluster_kubeconfigs
+      - (cluster_kubeconfigs[target_cluster] | expanduser) == (target_kubeconfig | expanduser)
+    fail_msg: >-
+      target_cluster is "{{ target_cluster }}" but target_kubeconfig is
+      {{ target_kubeconfig }}. Set both in the play's vars block: rendered
+      files go to {{ helm_values_dir }}/<target_cluster>, and a mismatch would
+      file one cluster's manifests under another cluster's name.
+    quiet: true
+
+# Longhorn keeps its previous value for an unknown one and says nothing; fail here instead.
+- name: Check that the node-down pod deletion policy is one Longhorn knows
+  ansible.builtin.assert:
+    that:
+      - longhorn_node_down_pod_deletion_policy in _lh_node_down_policies
+    fail_msg: >-
+      longhorn_node_down_pod_deletion_policy is
+      "{{ longhorn_node_down_pod_deletion_policy }}". Longhorn accepts only
+      {{ _lh_node_down_policies | join(', ') }} and would silently keep its old
+      value for anything else. See roles/longhorn/defaults/main.yml.
+    quiet: true
+  vars:
+    _lh_node_down_policies:
+      - do-nothing
+      - delete-statefulset-pod
+      - delete-deployment-pod
+      - delete-both-statefulset-and-deployment-pod
+
+- name: Ensure the rendered-values directory exists
+  ansible.builtin.file:
+    path: "{{ helm_values_cluster_dir }}"
+    state: directory
+    mode: "0700"
+
+# Rendered to a file outside the repository (mode 0600): values may carry credentials. The
+# helm role diffs this file against the release before it upgrades.
+- name: Render Longhorn values
+  ansible.builtin.template:
+    src: values.yaml.j2
+    dest: "{{ helm_values_cluster_dir }}/longhorn.yaml"
+    mode: "0600"
+  register: _longhorn_values
+
+# The long timeout covers the image pulls and the first start of every manager.
+- name: Install Longhorn
+  ansible.builtin.include_role:
+    name: helm_release
+  vars:
+    helm_release_name: longhorn
+    helm_release_chart: longhorn
+    helm_release_repo: https://charts.longhorn.io
+    helm_release_version: "{{ longhorn_version }}"
+    helm_release_namespace: "{{ longhorn_namespace }}"
+    helm_release_values_file: "{{ helm_values_cluster_dir }}/longhorn.yaml"
+    helm_release_values_rendered_changed: "{{ _longhorn_values is changed }}"
+    helm_release_timeout: "20m"
+
+- name: Wait for every Longhorn manager to be running
+  ansible.builtin.command: >
+    {{ kubectl_bin | expanduser }} -n {{ longhorn_namespace }}
+    rollout status daemonset/longhorn-manager --timeout=300s
+  environment:
+    KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+  changed_when: false
+
+# The install succeeding does not mean the settings were applied: read them back.
+- name: Verify the pinned Longhorn settings
+  ansible.builtin.import_tasks: verify_settings.yml
+
+# The schedule is longhorn_trim_cron, whatever the task is called.
+- name: Apply the daily filesystem-trim RecurringJob
+  ansible.builtin.include_role:
+    name: kubectl_apply
+  vars:
+    kubectl_apply_label: RecurringJob filesystem-trim
+    kubectl_apply_manifest: "{{ lookup('ansible.builtin.template', 'recurring-job-filesystem-trim.yaml.j2') }}"
+
+# The chart value only applies to disks Longhorn creates; existing disks keep their old
+# reservation. The script patches them and prints CHANGED or UNCHANGED, which drives
+# changed_when.
+- name: Align existing disks with the reservation percentage
+  ansible.builtin.command:
+    argv:
+      - python3
+      - "{{ role_path }}/files/reserve-disk-space.py"
+      - "{{ kubectl_bin | expanduser }}"
+      - "{{ longhorn_disk_reserved_percent }}"
+  environment:
+    KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+  register: _lh_reserve
+  changed_when: "'CHANGED' in _lh_reserve.stdout"
+
+- name: Report what the disks now reserve
+  ansible.builtin.debug:
+    msg: "{{ _lh_reserve.stdout_lines | default(['(dry run: the reservation was not touched)'], true) }}"
+
+# Two default StorageClasses make the class of every unnamed claim a coin toss. A missing
+# class is fine (NotFound); any other error is not.
+- name: Remove the default flag from a local-path StorageClass, if one exists
+  ansible.builtin.command: >
+    {{ kubectl_bin | expanduser }} annotate storageclass local-path
+    storageclass.kubernetes.io/is-default-class=false --overwrite
+  environment:
+    KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+  register: _localpath
+  changed_when: "'annotated' in _localpath.stdout"
+  failed_when:
+    - _localpath.rc != 0
+    - "'NotFound' not in _localpath.stderr"
+  when: longhorn_default_class | bool
+
+- name: Show the resulting StorageClasses
+  ansible.builtin.command: "{{ kubectl_bin | expanduser }} get storageclass"
+  environment:
+    KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+  register: _sc
+  check_mode: false
+  changed_when: false
+
+- name: Report
+  ansible.builtin.debug:
+    msg: "{{ _sc.stdout_lines }}"
+
+# The UI can delete volumes and has no login of its own, so it is not exposed.
+- name: Explain how to reach the Longhorn UI
+  ansible.builtin.debug:
+    msg: >-
+      Longhorn has a web UI, deliberately NOT exposed: it can delete volumes
+      and has no login of its own. Reach it through the API instead —
+      kubectl -n {{ longhorn_namespace }} port-forward svc/longhorn-frontend 8080:80
+      then open http://localhost:8080. The tunnel is authenticated by your
+      kubeconfig and disappears when you press Ctrl-C.

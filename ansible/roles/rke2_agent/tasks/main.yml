@@ -1,0 +1,89 @@
+# roles/rke2_agent: RKE2 worker nodes joining through a fixed registration address. See the role's README.md.
+
+- name: Create the RKE2 configuration directory
+  ansible.builtin.file:
+    path: "{{ rke2_config_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# Mode 0600 and no diff: the file carries the cluster join token.
+- name: Write the RKE2 agent configuration
+  ansible.builtin.template:
+    src: config.yaml.j2
+    dest: "{{ rke2_config_dir }}/config.yaml"
+    owner: root
+    group: root
+    mode: "0600"
+  diff: false
+  notify: Restart rke2-agent
+
+# `creates` makes the installer run once; the version is chosen by rke2_version, not by the run.
+- name: Install RKE2 (agent)
+  ansible.builtin.command: "{{ rke2_installer_path }}"
+  environment:
+    INSTALL_RKE2_TYPE: "agent"
+    INSTALL_RKE2_CHANNEL: "{{ rke2_channel }}"
+    INSTALL_RKE2_VERSION: "{{ rke2_version }}"
+    INSTALL_RKE2_ARTIFACT_URL: "{{ artifact_rke2_artifact_url }}"
+  args:
+    creates: /usr/local/bin/rke2
+
+- name: Ask whether the RKE2 binary is on the host
+  ansible.builtin.stat:
+    path: /usr/local/bin/rke2
+  register: _rke2_binary
+  check_mode: false
+
+# Stop at the cause instead of failing later on a missing unit.
+- name: Refuse to continue without the RKE2 binary
+  ansible.builtin.fail:
+    msg: >-
+      /usr/local/bin/rke2 is missing on {{ inventory_hostname }} after the
+      installer ran. Do not treat this as "the agent is not up yet" — the
+      install step above failed or was skipped. Read its output.
+  when:
+    - not ansible_check_mode
+    - not _rke2_binary.stat.exists
+
+- name: Ensure the rke2-agent service is enabled and running
+  ansible.builtin.service:
+    name: rke2-agent
+    enabled: true
+    state: started
+  when: _rke2_binary.stat.exists
+
+- name: Report in the dry run that the unit cannot exist yet
+  ansible.builtin.debug:
+    msg: >-
+      Check mode — /usr/local/bin/rke2 is not on {{ inventory_hostname }} yet,
+      so rke2-agent cannot exist either. A real run installs it first and then
+      starts it.
+  when:
+    - ansible_check_mode
+    - not _rke2_binary.stat.exists
+
+# Flush handlers so the membership check sees the configuration this run wrote.
+- name: Apply any pending configuration change before continuing
+  ansible.builtin.meta: flush_handlers
+
+# Asked on a control-plane node, because an agent has no admin kubeconfig. Skipped in check mode: a node that has not
+# joined cannot be asked about.
+- name: Wait for this node to appear as Ready in the cluster
+  ansible.builtin.command: >
+    {{ rke2_bin_dir }}/kubectl wait --for=condition=Ready
+    node/{{ ansible_facts.hostname }} --timeout=300s
+  environment:
+    KUBECONFIG: "{{ rke2_kubeconfig }}"
+  delegate_to: "{{ groups[rke2_server_group][0] }}"
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Report in the dry run that membership cannot be checked
+  ansible.builtin.debug:
+    msg: >-
+      Check mode — {{ ansible_facts.hostname }} has not joined anything, so
+      asking a server whether it is Ready would answer about a node that does
+      not exist yet.
+  when: ansible_check_mode

@@ -1,0 +1,50 @@
+# roles/rke2_common: node prerequisites for RKE2 and Longhorn, with kubelet thresholds checked before they are written. See the role's README.md.
+
+rke2_packages:
+  - curl
+  - open-iscsi
+  - nfs-common
+rke2_extra_packages: []
+
+rke2_config_dir: /etc/rancher/rke2
+rke2_bin_dir: /var/lib/rancher/rke2/bin
+rke2_kubeconfig: /etc/rancher/rke2/rke2.yaml
+
+rke2_installer_path: /usr/local/share/rke2-install.sh
+# Seconds to wait for the installer download before the fallback logic decides.
+rke2_installer_timeout: 30
+
+rke2_kernel_modules:
+  - overlay
+  - br_netfilter
+rke2_extra_kernel_modules: []
+
+# Set false only on nodes that really use multipath storage.
+rke2_disable_multipathd: true
+
+# Set by rke2_server through its role dependency; selects the unit name and whether a kubeconfig is exported.
+rke2_is_server: false
+
+# Off: the control-plane metrics endpoints stay on localhost. On binds them on all interfaces so a
+# scraper outside the node can reach them; allow only the scraper in the firewall.
+rke2_expose_metrics: false
+
+# Reservations and eviction thresholds are the kubelet's safety margin; they are validated by the first task before use.
+rke2_kube_reserved_cpu: "100m"
+rke2_kube_reserved_memory: "256Mi"
+rke2_system_reserved_cpu: "100m"
+rke2_system_reserved_memory: "256Mi"
+rke2_eviction_hard_memory: "100Mi"
+rke2_eviction_hard_nodefs: "10%"
+
+# Image garbage collection starts at the high mark and frees down to the low mark; the high mark must stay below 100 minus the eviction threshold.
+rke2_image_gc_high_percent: 85
+rke2_image_gc_low_percent: 80
+
+rke2_eviction_hard_nodefs_inodes: "5%"
+
+rke2_eviction_minimum_reclaim: "0%"
+
+# Extra taints and labels for this node; used by the agent role.
+rke2_node_taints: []
+rke2_node_labels: []

@@ -1,0 +1,9 @@
+# roles/pbs_verify_job: a Proxmox Backup Server verify job as code. See the role's README.md.
+---
+# The job as it should exist on the backup server: its id, the datastore it verifies, a PBS
+# calendar schedule, and how many days a verified snapshot counts as fresh. ignore-verified is
+# not managed, so the server's own default applies. A different schedule is a separate decision.
+pbs_verify_job_id: nightly-verify
+pbs_verify_job_store: tank
+pbs_verify_job_schedule: "daily"
+pbs_verify_job_outdated_after: 60

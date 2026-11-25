@@ -1,0 +1,49 @@
+# A cert-manager Certificate for something outside Kubernetes, rendered by Ansible.
+# cert-manager's ingress-shim only serves Ingress objects; a daemon on a VM has none, so the object
+# is written out and the signed result is copied to the machine. The cluster stays the authority
+# either way: one root to import, not one per service.
+{% if vm_certificate_create_namespace %}
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ vm_certificate_namespace }}
+
+{% endif %}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ vm_certificate_name | replace('.', '-') }}
+  namespace: {{ vm_certificate_namespace }}
+spec:
+  secretName: {{ vm_certificate_name | replace('.', '-') }}-tls
+  duration: {{ vm_certificate_duration }}
+  renewBefore: {{ vm_certificate_renew_before }}
+{% if vm_certificate_common_name %}
+  commonName: "{{ vm_certificate_common_name }}"
+{% endif %}
+{% if vm_certificate_usages %}
+  usages:
+{% for u in vm_certificate_usages %}
+    - "{{ u }}"
+{% endfor %}
+{% endif %}
+  dnsNames:
+    - "{{ vm_certificate_name }}"
+{% for n in vm_certificate_extra_names %}
+    - "{{ n }}"
+{% endfor %}
+{% if vm_certificate_ip_addresses %}
+  ipAddresses:
+{% for ip in vm_certificate_ip_addresses %}
+    - "{{ ip }}"
+{% endfor %}
+{% endif %}
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: {{ vm_certificate_issuer_name }}
+    kind: {{ vm_certificate_issuer_kind }}
+    group: cert-manager.io

@@ -1,0 +1,6 @@
+// roles/auto_patch: unattended security updates, proven through apt-config, plus a patch-age metric. See the role's README.md.
+// {{ ansible_managed }}
+// Daily index refresh and daily unattended upgrade; the unattended-upgrades package ships the timers that act on these.
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";

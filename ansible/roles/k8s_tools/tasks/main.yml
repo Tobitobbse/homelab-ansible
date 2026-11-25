@@ -1,0 +1,162 @@
+# roles/k8s_tools: kubectl, helm, k9s, kompose and promtool on the control node, each checked against its published checksum. See the role's README.md.
+
+- name: Require the versions of the tools that have no stable channel
+  ansible.builtin.assert:
+    that:
+      - k8s_tools_helm_version | length > 0
+      - k8s_tools_kompose_version | length > 0
+      - k8s_tools_k9s_version | length > 0
+      - k8s_tools_promtool_version | length > 0
+    fail_msg: >-
+      Set k8s_tools_helm_version, k8s_tools_kompose_version, k8s_tools_k9s_version and
+      k8s_tools_promtool_version to the releases you tested (an empty kubectl version takes the
+      current stable release).
+    quiet: true
+
+# Everything lands in a user directory on the control node; no root needed.
+- name: Create the local bin directory
+  ansible.builtin.file:
+    path: "{{ k8s_tools_bin_dir }}"
+    state: directory
+    mode: "0755"
+
+# Only when no version is pinned.
+- name: Look up the current stable kubectl version
+  ansible.builtin.uri:
+    url: "{{ artifact_base_dl_k8s }}/release/stable.txt"
+    return_content: true
+  register: _kubectl_stable
+  check_mode: false
+  when: k8s_tools_kubectl_version | length == 0
+
+- name: Decide which kubectl version to install
+  ansible.builtin.set_fact:
+    _kubectl_version: >-
+      {{ k8s_tools_kubectl_version if k8s_tools_kubectl_version | length > 0
+         else _kubectl_stable.content | trim }}
+
+# Every download below is verified against the checksum its project publishes; a mismatch fails the task.
+- name: Fetch the published kubectl checksum
+  ansible.builtin.uri:
+    url: "{{ artifact_base_dl_k8s }}/release/{{ _kubectl_version }}/bin/linux/amd64/kubectl.sha256"
+    return_content: true
+  register: _kubectl_sha
+  check_mode: false
+
+# `get_url` with `checksum:` is idempotent: an existing file with the right hash is left alone.
+- name: Install kubectl
+  ansible.builtin.get_url:
+    url: "{{ artifact_base_dl_k8s }}/release/{{ _kubectl_version }}/bin/linux/amd64/kubectl"
+    dest: "{{ k8s_tools_bin_dir }}/kubectl"
+    checksum: "sha256:{{ _kubectl_sha.content | trim }}"
+    mode: "0755"
+
+- name: Fetch the published helm checksum
+  ansible.builtin.uri:
+    url: "{{ artifact_base_get_helm }}/helm-{{ k8s_tools_helm_version }}-linux-amd64.tar.gz.sha256sum"
+    return_content: true
+  register: _helm_sha
+  check_mode: false
+
+- name: Download the helm archive
+  ansible.builtin.get_url:
+    url: "{{ artifact_base_get_helm }}/helm-{{ k8s_tools_helm_version }}-linux-amd64.tar.gz"
+    dest: "/tmp/helm-{{ k8s_tools_helm_version }}.tar.gz"
+    checksum: "sha256:{{ _helm_sha.content.split()[0] }}"
+    mode: "0644"
+
+- name: Unpack helm
+  ansible.builtin.unarchive:
+    src: "/tmp/helm-{{ k8s_tools_helm_version }}.tar.gz"
+    dest: "{{ k8s_tools_bin_dir | expanduser }}"
+    remote_src: true
+    extra_opts:
+      - --strip-components=1
+      - linux-amd64/helm
+    mode: "0755"
+    creates: "{{ k8s_tools_bin_dir | expanduser }}/helm"
+  when: not ansible_check_mode
+
+- name: Fetch the kompose checksum file
+  ansible.builtin.uri:
+    url: "{{ artifact_base_github }}/kubernetes/kompose/releases/download/{{ k8s_tools_kompose_version }}/SHA256_SUM"
+    return_content: true
+  register: _kompose_sums
+  check_mode: false
+
+- name: Extract the checksum for the linux-amd64 binary
+  ansible.builtin.set_fact:
+    _kompose_sha: >-
+      {{ (_kompose_sums.content.splitlines()
+          | select('search', 'kompose-linux-amd64$')
+          | first).split()[0] }}
+
+- name: Install kompose
+  ansible.builtin.get_url:
+    url: "{{ artifact_base_github }}/kubernetes/kompose/releases/download/{{ k8s_tools_kompose_version }}/kompose-linux-amd64"
+    dest: "{{ k8s_tools_bin_dir }}/kompose"
+    checksum: "sha256:{{ _kompose_sha }}"
+    mode: "0755"
+
+- name: Fetch the k9s checksum file
+  ansible.builtin.uri:
+    url: "{{ artifact_base_github }}/derailed/k9s/releases/download/{{ k8s_tools_k9s_version }}/checksums.sha256"
+    return_content: true
+  register: _k9s_sums
+  check_mode: false
+
+- name: Extract the checksum for the linux archive
+  ansible.builtin.set_fact:
+    _k9s_sha: >-
+      {{ (_k9s_sums.content.splitlines()
+          | select('search', 'k9s_Linux_amd64\.tar\.gz$')
+          | first).split()[0] }}
+
+- name: Download the k9s archive
+  ansible.builtin.get_url:
+    url: "{{ artifact_base_github }}/derailed/k9s/releases/download/{{ k8s_tools_k9s_version }}/k9s_Linux_amd64.tar.gz"
+    dest: /tmp/k9s.tar.gz
+    checksum: "sha256:{{ _k9s_sha }}"
+    mode: "0644"
+
+# `creates` keeps this from re-extracting on every run.
+- name: Unpack k9s
+  ansible.builtin.unarchive:
+    src: /tmp/k9s.tar.gz
+    dest: "{{ k8s_tools_bin_dir | expanduser }}"
+    remote_src: true
+    include:
+      - k9s
+    mode: "0755"
+    creates: "{{ k8s_tools_bin_dir | expanduser }}/k9s"
+  when: not ansible_check_mode
+
+- name: Install promtool
+  ansible.builtin.import_tasks: promtool.yml
+
+# A shell redirect, so it always reports changed; it is cheap and rewrites one small file.
+- name: Generate kubectl shell completion
+  ansible.builtin.shell: >
+    {{ k8s_tools_bin_dir | expanduser }}/kubectl completion bash
+    > {{ ansible_facts.env.HOME }}/.kubectl-completion.bash
+  changed_when: true
+
+# A managed block in the shell profile; re-running replaces it, never appends a second copy.
+- name: Wire kubectl into the interactive shell
+  ansible.builtin.blockinfile:
+    path: "{{ ansible_facts.env.HOME }}/.bashrc"
+    marker: "# {mark} ANSIBLE MANAGED — kubernetes tooling"
+    create: true
+    mode: "0644"
+    block: |
+      export KUBECONFIG="{{ k8s_tools_kubeconfig | expanduser }}"
+      [ -f ~/.kubectl-completion.bash ] && source ~/.kubectl-completion.bash
+      alias k=kubectl
+      complete -o default -F __start_kubectl k
+
+- name: Report the installed versions
+  ansible.builtin.debug:
+    msg:
+      - "Installed in {{ k8s_tools_bin_dir }}: kubectl {{ _kubectl_version }}, helm, kompose {{ k8s_tools_kompose_version }}, k9s {{ k8s_tools_k9s_version }}, promtool {{ k8s_tools_promtool_version }}."
+      - "kubectl is pinned in k8s_tools_kubectl_version; bump it together with rke2_version."
+      - "Open a new shell (or run `source ~/.bashrc`) to pick up KUBECONFIG and completion."

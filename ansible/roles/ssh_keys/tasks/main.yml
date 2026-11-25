@@ -1,0 +1,240 @@
+# roles/ssh_keys: one key pair per connection on the control node; the public halves go into the key registry. See the role's README.md.
+
+# At least one of the three ways to describe connections must be filled, otherwise the role would do nothing and say so.
+- name: Validate the inputs
+  ansible.builtin.assert:
+    that:
+      - (ssh_key_sets | length > 0 and ssh_key_targets | length > 0)
+        or (ssh_key_sets_root | length > 0 and ssh_key_targets_root | length > 0)
+        or (ssh_key_pairs | length > 0)
+    fail_msg: >-
+      ssh_key_sets/ssh_key_targets (or their _root counterparts, or ssh_key_pairs)
+      must be set — see inventory/<yours>/group_vars/all/vars.yml.
+
+# Ansible needs setfacl to hand temporary files to an unprivileged `become_user`.
+- name: Install acl — required to become an unprivileged user
+  ansible.builtin.apt:
+    name: acl
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  become: true
+
+- name: Make sure the registry directory exists
+  ansible.builtin.file:
+    path: "{{ ssh_keys_registry }}"
+    state: directory
+    owner: "{{ ssh_keys_registry_owner }}"
+    group: "{{ ssh_keys_registry_owner }}"
+    mode: "0755"
+  become: true
+
+- name: Start the connection list empty
+  ansible.builtin.set_fact:
+    _connections: []
+
+# The product of sets and targets becomes one list of connections. The key name encodes who, from where, to whom and which host:
+# <local>@<source>--<remote>@<target>.
+- name: Enumerate every connection that gets a key
+  ansible.builtin.set_fact:
+    _connections: >-
+      {{ _connections | default([]) + [{
+           'local_user':   item.0.local_user,
+           'remote_user':  item.0.remote_user,
+           'ssh_config':   item.0.ssh_config | default(false),
+           'target':       item.1,
+           'target_short': item.1 | regex_replace('\..*$', ''),
+           'name':         item.0.local_user ~ '@' ~ ssh_keys_source_host ~ '--'
+                           ~ item.0.remote_user ~ '@' ~ (item.1 | regex_replace('\..*$', ''))
+         }] }}
+  loop: >-
+    {{ (ssh_key_sets | product(ssh_key_targets) | list)
+       + (ssh_key_sets_root | product(ssh_key_targets_root) | list) }}
+  loop_control:
+    label: "{{ item.0.local_user }} -> {{ item.0.remote_user }}@{{ item.1 }}"
+
+- name: Add the explicit connections
+  ansible.builtin.set_fact:
+    _connections: >-
+      {{ _connections + [{
+           'local_user':   item.local_user,
+           'remote_user':  item.remote_user,
+           'ssh_config':   item.ssh_config | default(false),
+           'target':       item.target,
+           'target_short': item.target,
+           'name':         item.local_user ~ '@' ~ ssh_keys_source_host ~ '--'
+                           ~ item.remote_user ~ '@' ~ item.target
+         }] }}
+  loop: "{{ ssh_key_pairs }}"
+  loop_control:
+    label: "{{ item.local_user }} -> {{ item.remote_user }}@{{ item.target }}"
+
+- name: Ensure each local user has an Ansible temp directory
+  ansible.builtin.file:
+    path: "/home/{{ item }}/.ansible/tmp"
+    state: directory
+    owner: "{{ item }}"
+    group: "{{ item }}"
+    mode: "0700"
+  loop: "{{ (ssh_key_sets + ssh_key_sets_root + ssh_key_pairs) | map(attribute='local_user') | unique | list }}"
+  become: true
+
+- name: Ensure each local user has a ~/.ssh directory
+  ansible.builtin.file:
+    path: "/home/{{ item }}/.ssh"
+    state: directory
+    owner: "{{ item }}"
+    group: "{{ item }}"
+    mode: "0700"
+  loop: "{{ (ssh_key_sets + ssh_key_sets_root + ssh_key_pairs) | map(attribute='local_user') | unique | list }}"
+  become: true
+
+- name: Ensure each local user has an SSH control-socket directory
+  ansible.builtin.file:
+    path: "/home/{{ item }}/.ssh/control"
+    state: directory
+    owner: "{{ item }}"
+    group: "{{ item }}"
+    mode: "0700"
+  loop: "{{ (ssh_key_sets + ssh_key_sets_root + ssh_key_pairs) | map(attribute='local_user') | unique | list }}"
+  become: true
+
+# openssh_keypair only creates a key that does not exist yet, so a second run never replaces a key that is already distributed.
+- name: Generate the key pairs
+  community.crypto.openssh_keypair:
+    path: "/home/{{ item.local_user }}/.ssh/{{ item.name }}_ed25519"
+    type: ed25519
+    comment: "{{ item.name }}"
+    passphrase: "{{ ssh_keys_passphrase | default(omit, true) }}"
+    owner: "{{ item.local_user }}"
+    group: "{{ item.local_user }}"
+    mode: "0600"
+  loop: "{{ _connections }}"
+  loop_control:
+    label: "{{ item.name }}"
+  become: true
+  become_user: "{{ item.local_user }}"
+  register: _ssh_keys_generated
+
+# Remembered for the commit gate below: a new key must be committed before it can be used.
+- name: Note which key pairs are new
+  ansible.builtin.set_fact:
+    _ssh_keys_new: "{{ _ssh_keys_generated.results | selectattr('changed') | map(attribute='item.name') | list }}"
+
+# Only the public half leaves the user's directory. In --check a key that would be new has no file to copy yet, so it is skipped.
+- name: Copy the public keys into the registry
+  ansible.builtin.copy:
+    src: "/home/{{ item.local_user }}/.ssh/{{ item.name }}_ed25519.pub"
+    dest: "{{ ssh_keys_registry }}/{{ item.name }}_ed25519.pub"
+    remote_src: true
+    owner: "{{ ssh_keys_registry_owner }}"
+    group: "{{ ssh_keys_registry_owner }}"
+    mode: "0644"
+  loop: "{{ _connections }}"
+  loop_control:
+    label: "{{ item.name }}"
+  become: true
+  when: not (ansible_check_mode and item.name in _ssh_keys_new)
+
+# The next three tasks ask the version control system, as the registry owner, which public keys are not committed. They are read-only and run in --check.
+- name: Find the repository that holds the registry
+  ansible.builtin.command:
+    argv: [git, rev-parse, --show-toplevel]
+    chdir: "{{ ssh_keys_registry }}"
+  become: true
+  become_user: "{{ ssh_keys_registry_owner }}"
+  register: _ssh_keys_top
+  check_mode: false
+  changed_when: false
+
+- name: Read the public keys in the registry that git does not have at all
+  ansible.builtin.command:
+    argv:
+      - git
+      - --no-optional-locks
+      - -c
+      - core.quotePath=false
+      - ls-files
+      - --others
+      - --exclude-standard
+      - --full-name
+      - --
+      - "*.pub"
+    chdir: "{{ ssh_keys_registry }}"
+  become: true
+  become_user: "{{ ssh_keys_registry_owner }}"
+  register: _ssh_keys_untracked
+  check_mode: false
+  changed_when: false
+
+- name: Read the public keys in the registry that differ from the last commit
+  ansible.builtin.command:
+    argv:
+      - git
+      - --no-optional-locks
+      - -c
+      - core.quotePath=false
+      - diff
+      - --name-only
+      - --no-renames
+      - --diff-filter=AMTU
+      - HEAD
+      - --
+      - "*.pub"
+    chdir: "{{ ssh_keys_registry }}"
+  become: true
+  become_user: "{{ ssh_keys_registry_owner }}"
+  register: _ssh_keys_changed
+  check_mode: false
+  changed_when: false
+
+# Untracked files and modified files together: a key that exists on disk but not in a commit is not yet part of the record.
+- name: Work out which public keys wait for a commit
+  ansible.builtin.set_fact:
+    _ssh_keys_uncommitted: "{{ (_ssh_keys_untracked.stdout_lines + _ssh_keys_changed.stdout_lines) | unique | sort }}"
+
+- name: Report in the dry run what a real run would do here
+  ansible.builtin.debug:
+    msg: >-
+      A real run would: stop on {{ inventory_hostname }} until {{ (_ssh_keys_uncommitted | length) + (_ssh_keys_new | length) }} public key(s)
+      in the registry are committed ({{ _ssh_keys_new | length }} of them still to be generated).
+  when:
+    - ansible_check_mode
+    - (_ssh_keys_uncommitted | length > 0) or (_ssh_keys_new | length > 0)
+
+# The roles that read the registry (users) would otherwise distribute keys nobody committed, and a rebuild from the repository would lock you out. The message carries the exact commands; the second run passes.
+- name: Stop until the public keys in the registry are committed
+  ansible.builtin.fail:
+    msg: >-
+      STOP on {{ inventory_hostname }}: {{ _ssh_keys_uncommitted | length }} public key(s) in the registry are not committed
+      (generated in this run: {{ _ssh_keys_new | join(', ') | default('none', true) }}).
+      Commit them as {{ ssh_keys_registry_owner }} on {{ inventory_hostname }}, then run this playbook again for this host
+      (the second run passes).
+      On {{ inventory_hostname }}, as {{ ssh_keys_registry_owner }}: cd {{ _ssh_keys_top.stdout }} && git add -- {{ _ssh_keys_uncommitted | map('quote') | join(' ') }}
+      && git commit -m 'Register SSH keys' -- {{ _ssh_keys_uncommitted | map('quote') | join(' ') }} && git push
+      ; then on the control node, in ansible/: ansible-playbook playbooks/ssh-keys.yml --limit {{ inventory_hostname }}
+  when:
+    - not ansible_check_mode
+    - _ssh_keys_uncommitted | length > 0
+
+# A managed block in ~/.ssh/config, rendered from the same connection list, so the user's own entries around it are preserved.
+- name: Write the Host entries into each local user's ssh config
+  ansible.builtin.blockinfile:
+    path: "/home/{{ item }}/.ssh/config"
+    create: true
+    owner: "{{ item }}"
+    group: "{{ item }}"
+    mode: "0600"
+    marker: "# {mark} ANSIBLE MANAGED — managed hosts (roles/ssh_keys)"
+    block: "{{ lookup('template', 'ssh_config.j2') }}"
+  vars:
+    _local_user: "{{ item }}"
+  loop: "{{ (ssh_key_sets + ssh_key_sets_root + ssh_key_pairs) | map(attribute='local_user') | unique | list }}"
+  become: true
+
+# Generating a key authorizes nothing: the users role copies the public halves to the destinations.
+- name: Report
+  ansible.builtin.debug:
+    msg:
+      - "{{ _connections | length }} key pairs in place; public keys are in {{ ssh_keys_registry }}."
+      - "Nothing is authorized anywhere until roles/users has run against the destinations."

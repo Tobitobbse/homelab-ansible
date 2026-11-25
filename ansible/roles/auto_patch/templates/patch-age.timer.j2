@@ -1,0 +1,11 @@
+# roles/auto_patch: unattended security updates, proven through apt-config, plus a patch-age metric. See the role's README.md.
+[Unit]
+Description=Write the unattended-upgrades age every {{ auto_patch_age_interval }}
+
+[Timer]
+# A first run shortly after boot, then at a fixed interval after each run.
+OnBootSec=4min
+OnUnitActiveSec={{ auto_patch_age_interval }}
+
+[Install]
+WantedBy=timers.target

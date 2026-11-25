@@ -1,0 +1,63 @@
+#jinja2: trim_blocks: True, lstrip_blocks: True
+# roles/rke2_server: RKE2 control-plane nodes: the first one bootstraps, further ones join one at a time. See the role's README.md.
+
+# Shared join secret; the file is written with mode 0600.
+token: "{{ rke2_token }}"
+
+# The first server has no `server:` line (it creates the cluster); the others register against the fixed API address.
+{% if rke2_is_first_server %}
+{% else %}
+server: "https://{{ rke2_api_host }}:{{ rke2_supervisor_port }}"
+{% endif %}
+
+# Names and addresses the API certificate must be valid for.
+tls-san:
+{% for san in rke2_tls_sans %}
+  - "{{ san }}"
+{% endfor %}
+
+write-kubeconfig-mode: "0600"
+
+# Local etcd snapshots; copy them off the node with rke2_etcd_offsite.
+etcd-snapshot-schedule-cron: "{{ rke2_etcd_snapshot_schedule }}"
+etcd-snapshot-retention: {{ rke2_etcd_snapshot_retention }}
+
+{% if rke2_expose_metrics %}
+kube-controller-manager-arg:
+  - "bind-address=0.0.0.0"
+kube-scheduler-arg:
+  - "bind-address=0.0.0.0"
+kube-proxy-arg:
+  - "metrics-bind-address=0.0.0.0"
+etcd-arg:
+  - "listen-metrics-urls=http://0.0.0.0:2381"
+{% endif %}
+
+# Keep ordinary workloads off the control plane.
+{% if rke2_taint_servers %}
+node-taint:
+  - "CriticalAddonsOnly=true:NoExecute"
+{% endif %}
+
+{% if rke2_disable | length > 0 %}
+disable:
+{% for component in rke2_disable %}
+  - "{{ component }}"
+{% endfor %}
+{% endif %}
+
+# Reservations and thresholds; see rke2_common for the checks on their values.
+kubelet-arg:
+  - "kube-reserved=cpu={{ rke2_kube_reserved_cpu }},memory={{ rke2_kube_reserved_memory }}"
+  - "system-reserved=cpu={{ rke2_system_reserved_cpu }},memory={{ rke2_system_reserved_memory }}"
+  - "eviction-hard=memory.available<{{ rke2_eviction_hard_memory }},nodefs.available<{{ rke2_eviction_hard_nodefs }}{% if rke2_server_kubelet_gc_explicit | bool %},nodefs.inodesFree<{{ rke2_eviction_hard_nodefs_inodes }}{% endif %}"
+{% if rke2_server_kubelet_gc_explicit | bool %}
+  - "eviction-minimum-reclaim=nodefs.available={{ rke2_eviction_minimum_reclaim }},imagefs.available={{ rke2_eviction_minimum_reclaim }}"
+  - "image-gc-high-threshold={{ rke2_image_gc_high_percent }}"
+  - "image-gc-low-threshold={{ rke2_image_gc_low_percent }}"
+{% endif %}
+# In strict mode the default registry endpoint is removed so a failing mirror cannot be bypassed silently.
+{% if artifact_proxy_enabled | bool and artifact_proxy_strict | bool %}
+
+disable-default-registry-endpoint: true
+{% endif %}

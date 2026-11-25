@@ -1,0 +1,56 @@
+# roles/longhorn: Longhorn through helm_release, its settings read back from the cluster after the install. See the role's README.md.
+
+# Read-only, so it runs in --check as well. Longhorn needs a short while to apply new
+# settings, hence the retries; in a dry run nothing was changed, so one try is enough.
+- name: Read the pinned Longhorn settings back from the cluster
+  ansible.builtin.command:
+    argv:
+      - python3
+      - "{{ role_path }}/files/verify-settings.py"
+      - "{{ kubectl_bin | expanduser }}"
+      - "{{ longhorn_namespace }}"
+      - "-"
+    stdin: "{{ longhorn_pinned_settings | to_json }}"
+  environment:
+    KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+  register: _lh_verify
+  check_mode: false
+  changed_when: false
+  retries: "{{ 0 if ansible_check_mode else 12 }}"
+  delay: 5
+  until: ansible_check_mode or _lh_verify.rc == 0
+  ignore_errors: true
+
+- name: Report the pinned settings in a dry run
+  ansible.builtin.debug:
+    msg: >-
+      {{ _lh_verify.stdout_lines | default(['(no output)'], true) }}
+      {{ '— unchanged.' if _lh_verify.rc == 0
+         else '— the real run changes these through helm upgrade; nothing is changed in --check.' }}
+  when: ansible_check_mode
+
+# Return code 2 means the check itself could not run: it must not be read as "settings match".
+- name: Check that Longhorn applied every pinned setting
+  ansible.builtin.assert:
+    that:
+      - _lh_verify.rc == 0
+    fail_msg: >-
+      One minute after the upgrade, Longhorn does not hold what
+      roles/longhorn/templates/values.yaml.j2 says
+      {{ '(the check itself could not run — see below)' if _lh_verify.rc == 2 else '' }}:
+      {{ _lh_verify.stdout_lines | default([], true) | select('search', '^(DIFFERS|MISSING|ERROR)') | list | join('; ') }}.
+      Longhorn ignores an invalid key or value silently. Compare the ConfigMap
+      with the Settings:
+      kubectl -n {{ longhorn_namespace }} get cm longhorn-default-setting -o yaml
+      and the manager log:
+      kubectl -n {{ longhorn_namespace }} logs ds/longhorn-manager | grep -i default-setting.
+      Until they agree, what happens when a worker dies, a disk stalls or a
+      replica breaks is not what roles/longhorn/defaults/main.yml decided.
+    success_msg: >-
+      {{ longhorn_pinned_settings | length }} pinned Longhorn settings read back
+      from the cluster and all matching — node-down-pod-deletion-policy =
+      {{ longhorn_node_down_pod_deletion_policy }},
+      concurrent-replica-rebuild-per-node-limit =
+      {{ longhorn_concurrent_replica_rebuild_per_node_limit }}, auto-salvage =
+      {{ longhorn_auto_salvage | lower }}
+  when: not ansible_check_mode

@@ -1,0 +1,115 @@
+# playbooks/log-volume.yml: move /var/log onto a volume of its own, one host and one phase at a time.
+#
+# Phases (each runs only when named with --tags; every one is tagged `never`):
+#   prepare          find the disk by serial, prove it empty, LVM + ext4, copy /var/log onto it.
+#                    Changes only the new disk.
+#   activate         journald and logrotate limits; with -e log_volume_reboot=true also a last mirror,
+#                    the fstab line and a reboot.
+#   adopt            read the mount back, archive the hidden old /var/log, prove it by digest.
+#   purge            -e log_volume_purge=<short host name>: delete the hidden old directory.
+#   discard_partial  -e log_volume_discard_partial=<timestamp>: remove a half-written archive.
+#
+# Usage, from the ansible/ directory, always with --limit and one host:
+#   ansible-playbook playbooks/log-volume.yml --limit <host> --tags prepare --check --diff
+#   ansible-playbook playbooks/log-volume.yml --limit <host> --tags prepare
+# Read the check run first. Every phase refuses with its cause when a precondition does not hold.
+
+# A guard play, tagged `always`: it runs whatever phase is chosen and stops the run before a phase starts.
+- name: Refuse to run without --limit, or against several hosts when it reboots or deletes
+  hosts: all:!control:!hypervisors
+  gather_facts: false
+  become: false
+  tags: [always]
+
+  tasks:
+    # Without --limit the play would address every host in the list, and a typo in a host name would
+    # hide behind "no hosts matched".
+    - name: Stop when no host limit was given
+      ansible.builtin.assert:
+        that: ansible_limit is defined
+        quiet: true
+        fail_msg: >-
+          Run this playbook with --limit <one host>. Without it the play would address every VM in the
+          list and hide a typo in the host name behind "no hosts matched".
+
+    # Reboot and the two delete phases name exactly one host: the operator checks the host's own gates
+    # (cluster health, drain) between them.
+    - name: Stop when a reboot or a deletion would address more than one host
+      ansible.builtin.assert:
+        that: ansible_play_hosts_all | length == 1
+        quiet: true
+        fail_msg: >-
+          log_volume_reboot / log_volume_purge / log_volume_discard_partial name ONE host at a time (order them yourself, and
+          give control-plane and worker hosts their own gates in between); this run addresses
+          {{ ansible_play_hosts_all | length }}: {{ ansible_play_hosts_all | join(', ') }}.
+      when: >-
+        (log_volume_reboot | default(false) | bool) or (log_volume_purge | default('') | string | length > 0)
+        or (log_volume_discard_partial | default('') | string | length > 0)
+
+    # A reboot that takes the control node down mid-run would cut the playbook off.
+    - name: Stop when the reboot would run on the machine that runs this playbook
+      ansible.builtin.assert:
+        that: (hostvars[ansible_play_hosts_all | first].ansible_connection | default('ssh')) != 'local'
+        quiet: true
+        fail_msg: >-
+          log_volume_reboot on {{ ansible_play_hosts_all | first }} would reboot the machine this run
+          started on (its connection is `local`). Run it from the control node, which reaches the host over SSH.
+      when: log_volume_reboot | default(false) | bool
+
+# serial: 1, as a second line of defence behind the limit.
+- name: A volume of its own for /var/log
+  hosts: all:!control:!hypervisors
+  gather_facts: false
+  become: true
+  serial: 1
+
+  tasks:
+    # tags: [.., never] means the phase runs only when it is named.
+    - name: Prepare - find the disk, prove it empty, build the volume, copy /var/log onto it
+      ansible.builtin.import_role:
+        name: log_volume
+        tasks_from: prepare.yml
+      tags: [prepare, never]
+
+    - name: Activate - limits for journald and logrotate; with log_volume_reboot also the fstab line
+      ansible.builtin.import_role:
+        name: log_volume
+        tasks_from: activate.yml
+      tags: [activate, never]
+
+    # Only when activate wrote the fstab line and set the flag; never in a dry run.
+    - name: Reboot the guest to switch /var/log (only after activate armed it)
+      ansible.builtin.reboot:
+        msg: "log-volume: /var/log moves to its own volume"
+        reboot_timeout: "{{ log_volume_reboot_timeout | default(600) }}"
+      when:
+        - log_volume_reboot_ready | default(false) | bool
+        - not ansible_check_mode
+      tags: [activate, never]
+
+    # The flag is cleared right after it is used.
+    - name: Disarm the reboot (a second play of this run must not reboot again)
+      ansible.builtin.set_fact:
+        log_volume_reboot_ready: false
+      when: log_volume_reboot_ready | default(false) | bool
+      tags: [activate, never]
+
+    # Run after the reboot.
+    - name: Adopt - read the mount back, archive the hidden old /var/log, write the marker
+      ansible.builtin.import_role:
+        name: log_volume
+        tasks_from: adopt.yml
+      tags: [adopt, never]
+
+    # The one irreversible phase; its gates are in the role.
+    - name: Purge - delete the hidden old /var/log (named per host)
+      ansible.builtin.import_role:
+        name: log_volume
+        tasks_from: purge.yml
+      tags: [purge, never]
+
+    - name: Discard the half-written archive of an interrupted adopt (named per host and directory)
+      ansible.builtin.import_role:
+        name: log_volume
+        tasks_from: discard_partial.yml
+      tags: [discard_partial, never]

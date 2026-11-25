@@ -1,0 +1,11 @@
+# An HAProxy + keepalived pair in front of the cluster, one virtual address (k8s_vip).
+#   ansible-playbook playbooks/loadbalancers.yml --check --diff
+#   ansible-playbook playbooks/loadbalancers.yml
+# Address the pair as a whole: a run limited to ONE load balancer cannot tell whether the VIP is
+# held exactly once, and the role refuses that case instead of guessing.
+
+- name: HAProxy and keepalived
+  hosts: load_balancers
+  become: true
+  roles:
+    - haproxy_lb

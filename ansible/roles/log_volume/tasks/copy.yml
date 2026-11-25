@@ -1,0 +1,211 @@
+# roles/log_volume: mirror the live /var/log onto the new volume through a scratch mount. Used by
+# prepare and, once more, by activate right before the switch.
+---
+- name: Measure what {{ log_volume_path }} holds now (apparent bytes, this filesystem only)
+  ansible.builtin.command:
+    argv: [du, --summarize, --one-file-system, --bytes, "{{ log_volume_path }}"]
+  register: _lv_du
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+# du exits 1 for files that vanish while it counts, which is normal on a live log directory; any other
+# result is a failure.
+- name: Refuse when the size of {{ log_volume_path }} cannot be read
+  ansible.builtin.assert:
+    that:
+      - _lv_du.rc == 0 or _lv_du.rc == 1
+      - (_lv_du.stdout | default('') | trim).split() | length >= 1
+      - (_lv_du.stdout | default('') | trim).split() | first is match('^[0-9]+$')
+    quiet: true
+    fail_msg: >-
+      {{ inventory_hostname }}: du could not size {{ log_volume_path }} (rc {{ _lv_du.rc }}:
+      {{ _lv_du.stdout | default('') | trim }} {{ _lv_du.stderr | default('') | trim | truncate(160) }}).
+      Nothing was copied.
+  when: not ansible_check_mode
+
+- name: Make the scratch directory
+  ansible.builtin.file:
+    path: "{{ log_volume_scratch_dir }}/new"
+    state: directory
+    owner: "{{ log_volume_owner }}"
+    group: "{{ log_volume_group }}"
+    mode: "0700"
+  when: not ansible_check_mode
+
+# A block with an `always` so the scratch mount is released on every path.
+- name: Copy {{ log_volume_path }} onto the volume, then let it go again
+  when: not ansible_check_mode
+  block:
+    - name: Remember that this run has not mounted the volume yet
+      ansible.builtin.set_fact:
+        _lv_scratch_ours: false
+
+    # ext4 remembers where it was last mounted. This role's own copies leave the scratch path there, a
+    # filesystem nobody mounted says "<not available>".
+    - name: Read the superblock of the volume (when it was last mounted)
+      ansible.builtin.command:
+        argv: [tune2fs, -l, "{{ log_volume_lv_path }}"]
+      register: _lv_sb
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Judge when the volume was last mounted (a positive parse; anything else is UNREADABLE)
+      ansible.builtin.set_fact:
+        _lv_sb_last: >-
+          {%- set found = _lv_sb.stdout_lines | default([]) | select('match', '^Last mounted on:') | list -%}
+          {%- set v = (found[0].split(':', 1)[1] | trim) if (_lv_sb.rc | default(-1) == 0 and found | length == 1) else 'UNREADABLE' -%}
+          {{- v -}}
+
+    # rsync --delete below would erase whatever the volume collected since it went live. Anything but
+    # the two known values, or a field that cannot be parsed, stops the run before a byte is copied.
+    - name: Stop when the volume has been live (or its history cannot be read)
+      ansible.builtin.assert:
+        that: _lv_sb_last in ['<not available>', log_volume_scratch_dir ~ '/new']
+        quiet: true
+        fail_msg: >-
+          {{ inventory_hostname }}: the superblock of {{ log_volume_lv_path }} says it was last mounted on
+          '{{ _lv_sb_last }}' (tune2fs rc {{ _lv_sb.rc | default('none') }}). This role's own copies leave
+          '{{ log_volume_scratch_dir }}/new' there, a filesystem nobody mounted '<not available>' - anything else
+          (/var/log, /mnt, 'UNREADABLE') means the volume has been LIVE or cannot be judged, so it may hold the logs
+          written since the switch, and the mirror below (rsync --delete) would delete them. Nothing was mounted
+          or copied. If the host is meant to use the volume: put the line in {{ log_volume_fstab }} back, boot, and
+          run `--tags adopt`. To look at the volume, mount it read-only (mount -o ro), which leaves this field
+          alone; rebuilding it is a human decision.
+
+    - name: Make sure nothing is mounted on the scratch directory from an earlier run
+      ansible.builtin.command:
+        argv: [findmnt, --noheadings, --output, SOURCE, --mountpoint, "{{ log_volume_scratch_dir }}/new"]
+      register: _lv_scratch
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # Safe to clean up: it is this role's own volume on this role's own scratch path.
+    - name: Let go of a leftover mount of THIS volume on the scratch directory (a crashed earlier run)
+      ansible.builtin.command:
+        argv: [umount, "{{ log_volume_scratch_dir }}/new"]
+      when:
+        - _lv_scratch.rc | default(-1) == 0
+        - (_lv_scratch.stdout | default('') | trim) in [log_volume_mapper_path, log_volume_lv_path]
+
+    # Not ours: leave it alone.
+    - name: Stop when the scratch directory is mounted from something else
+      ansible.builtin.fail:
+        msg: >-
+          {{ log_volume_scratch_dir }}/new is a mount point of '{{ _lv_scratch.stdout | default('') | trim }}', which is
+          not this role's volume. Nothing was mounted or copied.
+      when:
+        - _lv_scratch.rc | default(-1) == 0
+        - (_lv_scratch.stdout | default('') | trim) not in [log_volume_mapper_path, log_volume_lv_path]
+
+    - name: Mount the volume on the scratch directory
+      ansible.builtin.command:
+        argv: [mount, -o, "nodev,nosuid", "{{ log_volume_lv_path }}", "{{ log_volume_scratch_dir }}/new"]
+
+    - name: Remember that the scratch mount is this run's (the cleanup below lets go of nothing else)
+      ansible.builtin.set_fact:
+        _lv_scratch_ours: true
+
+    - name: Ask what is mounted on the scratch directory now
+      ansible.builtin.command:
+        argv: [findmnt, --noheadings, --output, SOURCE, --mountpoint, "{{ log_volume_scratch_dir }}/new"]
+      register: _lv_scratch_now
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # The mount that was just made is read back; the copy starts only if the source is the volume.
+    - name: Stop when the scratch directory is not our volume
+      ansible.builtin.assert:
+        that:
+          - _lv_scratch_now.rc == 0
+          - (_lv_scratch_now.stdout | default('') | trim) in [log_volume_mapper_path, log_volume_lv_path]
+        quiet: true
+        fail_msg: >-
+          {{ inventory_hostname }}: after mounting {{ log_volume_lv_path }} the scratch directory reports
+          '{{ _lv_scratch_now.stdout | default('') | trim }}' (findmnt rc {{ _lv_scratch_now.rc }}), not the volume.
+          rsync was not started.
+
+    - name: Look for an archive on the volume
+      ansible.builtin.stat:
+        path: "{{ log_volume_scratch_dir }}/new/{{ log_volume_archive_dir }}"
+      register: _lv_vol_archive
+
+    # A second guard on the same risk: an archive directory on the volume means adopt ran on it.
+    - name: Stop when the volume has been live before
+      ansible.builtin.assert:
+        that: not (_lv_vol_archive.stat.exists | default(false))
+        quiet: true
+        fail_msg: >-
+          {{ inventory_hostname }}: the volume {{ log_volume_lv_path }} holds {{ log_volume_archive_dir }}/ - adopt.yml ran on it
+          once, so it carries this host's log history and the archive of the old {{ log_volume_path }}. Mirroring would delete
+          both. rsync was not started. If the host is meant to use the volume again, mount it (the line in {{ log_volume_fstab }},
+          then `mount {{ log_volume_path }}` after stopping the writers, or a reboot); `--tags adopt` reads it back.
+
+    # -aHAXx keeps permissions, hard links, ACLs and extended attributes and stays on one filesystem;
+    # --delete makes a repeat run converge. Exit 24 (files vanished while copying) is normal for logs.
+    - name: Mirror the current contents
+      ansible.builtin.command:
+        argv:
+          - rsync
+          - -aHAXx
+          - --numeric-ids
+          - --delete
+          - --exclude=/lost+found
+          - "{{ log_volume_path }}/"
+          - "{{ log_volume_scratch_dir }}/new/"
+      register: _lv_rsync
+      failed_when: _lv_rsync.rc not in [0, 24]
+      changed_when: true
+
+    - name: Measure what arrived (apparent bytes)
+      ansible.builtin.command:
+        argv: [du, --summarize, --one-file-system, --bytes, --exclude=lost+found, "{{ log_volume_scratch_dir }}/new"]
+      register: _lv_du_new
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # A plausibility floor: the volume must hold at least 90 percent of the source. Logs rotating
+    # between the two readings explain a few percent, not a failed copy.
+    - name: A copy that is a small part of the source did not happen
+      ansible.builtin.assert:
+        that:
+          - _lv_du_new.rc == 0
+          - (_lv_du_new.stdout | trim).split() | first | int * 10 >= (_lv_du.stdout | trim).split() | first | int * 9
+        quiet: true
+        fail_msg: >-
+          {{ inventory_hostname }}: the volume holds {{ (_lv_du_new.stdout | default('?') | trim).split() | first }} bytes after
+          the copy, the source {{ (_lv_du.stdout | trim).split() | first }}: less than 90 %. Logs that rotate away between the
+          two readings explain a few percent, not this. Nothing is switched; look at the rsync output.
+
+  # Release the mount on every path, but only if this run made it.
+  always:
+    - name: Let go of the scratch mount
+      ansible.builtin.command:
+        argv: [umount, "{{ log_volume_scratch_dir }}/new"]
+      register: _lv_umount
+      failed_when: false
+      changed_when: _lv_umount.rc == 0
+      when: _lv_scratch_ours | default(false)
+
+    - name: Ask whether the scratch mount is gone
+      ansible.builtin.command:
+        argv: [findmnt, --noheadings, --output, SOURCE, --mountpoint, "{{ log_volume_scratch_dir }}/new"]
+      register: _lv_scratch_after
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # A busy volume cannot be unmounted; the run stops rather than carry on with a mount in the way.
+    - name: A scratch mount that is still there stops the run
+      ansible.builtin.fail:
+        msg: >-
+          {{ log_volume_scratch_dir }}/new is still mounted after umount (rc {{ _lv_umount.rc | default('none') }}:
+          {{ _lv_umount.stderr | default('') | trim }}). The volume is busy; nothing else was changed. It goes away
+          with the next boot (/run is a tmpfs).
+      when:
+        - _lv_scratch_ours | default(false)
+        - _lv_scratch_after.rc | default(-1) == 0

@@ -1,0 +1,143 @@
+# roles/kubectl_apply: kubectl apply --server-side with a diff before and after, reporting changed only when an object changes. See the role's README.md.
+
+# Exactly one source: a kustomization directory, a file, or an inline manifest.
+- name: Check the call for {{ kubectl_apply_label }}
+  ansible.builtin.assert:
+    that:
+      - kubectl_apply_label | length > 0
+      - ([kubectl_apply_kustomization, kubectl_apply_file, kubectl_apply_manifest] | select | list | length) == 1
+    fail_msg: >-
+      roles/kubectl_apply needs kubectl_apply_label and exactly one of
+      kubectl_apply_kustomization, kubectl_apply_file and kubectl_apply_manifest
+      (label given: "{{ kubectl_apply_label }}").
+    quiet: true
+
+# `kubectl diff` exits 0 for no difference, 1 for a difference, above 1 on error. It only reads, so it runs in check mode.
+# In check mode a missing namespace or CRD is reported instead of failing, because an earlier step of a real run creates it.
+- name: Compare {{ kubectl_apply_label }} with the cluster
+  ansible.builtin.command:
+    argv:
+      - "{{ kubectl_apply_kubectl | expanduser }}"
+      - diff
+      - --server-side
+      - --force-conflicts
+      - "{{ _kubectl_apply_flag }}"
+      - "{{ _kubectl_apply_source }}"
+    stdin: "{{ kubectl_apply_manifest if kubectl_apply_manifest | length > 0 else omit }}"
+  vars: &kubectl_apply_source
+    _kubectl_apply_flag: "{{ '-k' if kubectl_apply_kustomization | length > 0 else '-f' }}"
+    _kubectl_apply_source: "{{ kubectl_apply_kustomization or kubectl_apply_file or '-' }}"
+    _kubectl_apply_not_built: 'namespaces "[^"]+" not found|no matches for kind'
+  environment:
+    KUBECONFIG: "{{ kubectl_apply_kubeconfig | expanduser }}"
+  register: _kubectl_apply_diff
+  failed_when: >-
+    _kubectl_apply_diff.rc > 1
+    and not (ansible_check_mode and _kubectl_apply_diff.stderr is search(_kubectl_apply_not_built))
+  changed_when: false
+  check_mode: false
+  no_log: "{{ kubectl_apply_secret | bool }}"
+
+# The task is `changed` in check mode exactly when the diff is not empty, so check mode reports the same as a real run would.
+- name: Show the plan for {{ kubectl_apply_label }}
+  ansible.builtin.debug:
+    msg: >-
+      {%- if _kubectl_apply_diff.rc == 0 -%}
+      {{ kubectl_apply_label }} matches the cluster — nothing to apply
+      {%- elif _kubectl_apply_diff.rc > 1 -%}
+      {{ kubectl_apply_label }} cannot be compared in --check: its
+      {{ 'namespace' if _kubectl_apply_diff.stderr is search('namespaces') else 'kind (a CRD)' }}
+      does not exist yet. A real run creates that in an earlier step and then
+      applies this
+      {%- elif kubectl_apply_secret | bool -%}
+      {{ kubectl_apply_label }} differs from the cluster (contents not shown)
+      — {{ 'a real run writes it' if ansible_check_mode else 'writing it now' }}
+      {%- else -%}
+      {{ kubectl_apply_label }} differs from the cluster in
+      {{ _kubectl_apply_diff.stdout_lines | select('match', '^diff ') | map('regex_replace', '^.*/', '') | list }}
+      — {{ _kubectl_apply_diff.stdout_lines | select('match', '^[-+][^-+]') | list | length }} changed lines;
+      {{ 'a real run applies it' if ansible_check_mode else 'applying it now' }}
+      {%- endif -%}
+  changed_when: ansible_check_mode and _kubectl_apply_diff.rc != 0
+
+# Server-side apply with forced conflicts: this repository is the owner of these fields. Secrets are never shown (`no_log`).
+- name: Apply {{ kubectl_apply_label }}
+  ansible.builtin.command:
+    argv:
+      - "{{ kubectl_apply_kubectl | expanduser }}"
+      - apply
+      - --server-side
+      - --force-conflicts
+      - "{{ _kubectl_apply_flag }}"
+      - "{{ _kubectl_apply_source }}"
+    stdin: "{{ kubectl_apply_manifest if kubectl_apply_manifest | length > 0 else omit }}"
+  vars: *kubectl_apply_source
+  environment:
+    KUBECONFIG: "{{ kubectl_apply_kubeconfig | expanduser }}"
+  when: _kubectl_apply_diff.rc == 1
+  changed_when: true
+  no_log: "{{ kubectl_apply_secret | bool }}"
+
+# Read-back: after a successful apply the diff should be empty.
+- name: Compare {{ kubectl_apply_label }} again after applying
+  ansible.builtin.command:
+    argv:
+      - "{{ kubectl_apply_kubectl | expanduser }}"
+      - diff
+      - --server-side
+      - --force-conflicts
+      - "{{ _kubectl_apply_flag }}"
+      - "{{ _kubectl_apply_source }}"
+    stdin: "{{ kubectl_apply_manifest if kubectl_apply_manifest | length > 0 else omit }}"
+  vars: *kubectl_apply_source
+  environment:
+    KUBECONFIG: "{{ kubectl_apply_kubeconfig | expanduser }}"
+  register: _kubectl_apply_rediff
+  failed_when: _kubectl_apply_rediff.rc > 1
+  changed_when: false
+  no_log: "{{ kubectl_apply_secret | bool }}"
+  when: _kubectl_apply_diff.rc == 1 and not ansible_check_mode
+
+# A diff that survives an apply means something else rewrites a field the manifest sets, and every run would change it again.
+- name: Say so if {{ kubectl_apply_label }} still differs after applying
+  ansible.builtin.debug:
+    msg: >-
+      {{ kubectl_apply_label }} was applied and still differs from the cluster
+      {%- if not kubectl_apply_secret | bool %} in
+      {{ _kubectl_apply_rediff.stdout_lines | select('match', '^diff ') | map('regex_replace', '^.*/', '') | list }}
+      {%- endif %}. On the first server-side apply of an object client-side
+      apply wrote, kubectl may need the next run to finish moving the
+      last-applied annotation; if it still differs then, something rewrites a
+      field the manifest sets (a webhook, a controller) and every run will
+      apply it again. Look with: kubectl diff --server-side
+      {{ '-k ' ~ kubectl_apply_kustomization if kubectl_apply_kustomization | length > 0
+         else ('-f ' ~ kubectl_apply_file if kubectl_apply_file | length > 0 else '-f <the manifest>') }}
+  when:
+    - _kubectl_apply_diff.rc == 1
+    - not ansible_check_mode
+    - _kubectl_apply_rediff.rc == 1
+
+# Generated ConfigMaps carry a content hash in their name, so old generations pile up. The prune script deletes only the
+# generations nothing references; in check mode it only plans.
+- name: Delete ConfigMaps a generator in {{ kubectl_apply_label }} left behind
+  ansible.builtin.command:
+    argv:
+      - python3
+      - "{{ kubectl_apply_prune_script }}"
+      - "{{ kubectl_apply_kustomization }}"
+      - "--kubectl={{ kubectl_apply_kubectl | expanduser }}"
+      - "{{ '--plan' if ansible_check_mode else '--delete' }}"
+  environment:
+    KUBECONFIG: "{{ kubectl_apply_kubeconfig | expanduser }}"
+  register: _kubectl_apply_prune
+  failed_when: _kubectl_apply_prune.rc > 1
+  changed_when: _kubectl_apply_prune.rc == 1
+  check_mode: false
+  when: kubectl_apply_kustomization | length > 0
+
+- name: Name the generator ConfigMaps of {{ kubectl_apply_label }} that {{ 'a real run deletes' if ansible_check_mode else 'were deleted' }}
+  ansible.builtin.debug:
+    msg: "{{ _kubectl_apply_prune.stdout_lines | select('match', '^(  DELETE|  kept |configmap )') | list }}"
+  when:
+    - kubectl_apply_kustomization | length > 0
+    - _kubectl_apply_prune.rc == 1

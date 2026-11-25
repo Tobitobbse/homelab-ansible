@@ -1,0 +1,20 @@
+# roles/tang defaults. Every input of the role, with the reason for its default.
+---
+
+# Debian and Ubuntu ship tang in the archive. curl and jose are what the read-back at the end of
+# the role uses to fetch and inspect the advertisement.
+tang_packages: [tang, curl, jose]
+
+# The port tangd.socket listens on. Clients bind with http://<server>:<port>, so changing it
+# later means binding every client again.
+tang_port: 80
+
+# Where the distribution's tangd@.service reads its keys. Not a setting of tangd: changing it
+# here would not move the directory tangd serves from.
+tang_keydir: /var/lib/tang
+
+# The addresses of the machines that unlock their disks through this server. Together with
+# loopback (for the read-back) they are the only sources systemd lets connect; everyone else
+# is refused before tangd sees the request.
+tang_clients: []
+tang_allowed_sources: "{{ tang_clients + ['127.0.0.1', '::1'] }}"

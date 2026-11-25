@@ -1,0 +1,34 @@
+# roles/common: base setup of an Ubuntu VM: disk growth, a data disk found by its stable id, sshd hardening with guards. See the role's README.md.
+---
+
+# The verdict is the guard for everything that follows.
+- name: Refuse to mount before data_disk.yml has decided
+  ansible.builtin.assert:
+    that: _data_disk_verdict is defined
+    quiet: true
+    fail_msg: >-
+      {{ inventory_hostname }}: data_disk_mount.yml ran without data_disk.yml in front of it
+      (_data_disk_verdict is not set). Nothing was mounted. Import data_disk.yml first.
+
+- name: Create the data disk mount point
+  ansible.builtin.file:
+    path: "{{ common_data_disk_path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ common_data_disk_mode }}"
+  when:
+    - _data_disk.stat.exists
+    - _data_disk_verdict in ['empty', 'signature']
+
+# Mounted by label, so the fstab entry survives a changed device name. An existing file system (verdict signature) is only mounted, never changed.
+- name: Mount the data disk (persistent via /etc/fstab)
+  ansible.posix.mount:
+    path: "{{ common_data_disk_path }}"
+    src: "LABEL={{ common_data_disk_label }}"
+    fstype: "{{ common_data_disk_fstype }}"
+    opts: "{{ common_data_disk_opts }}"
+    state: mounted
+  when:
+    - _data_disk.stat.exists
+    - _data_disk_verdict in ['empty', 'signature']

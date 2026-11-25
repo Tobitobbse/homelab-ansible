@@ -1,0 +1,27 @@
+# roles/rke2_etcd_offsite: a copy of the RKE2 etcd snapshots off the cluster. See the role's README.md.
+[Unit]
+Description=Copy the newest etcd snapshot, the cluster CA keys and the token to an NFS server
+Requires={{ rke2_etcd_offsite_mount_unit }}
+After={{ rke2_etcd_offsite_mount_unit }} network-online.target
+Wants=network-online.target
+
+# Oneshot, sandboxed: the only writable paths are the mount and the metrics directory.
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/rke2-etcd-offsite
+Environment="OFFSITE_MOUNT={{ rke2_etcd_offsite_mount }}"
+Environment="OFFSITE_HOST={{ inventory_hostname_short }}"
+Environment="OFFSITE_KEEP={{ rke2_etcd_offsite_keep }}"
+Environment="OFFSITE_SHRINK_PCT={{ rke2_etcd_offsite_shrink_pct }}"
+Environment="OFFSITE_MAX_SNAPSHOT_AGE={{ rke2_etcd_offsite_max_snapshot_age }}"
+Environment="OFFSITE_METRICS={{ rke2_etcd_offsite_metrics_file }}"
+User=root
+ProtectSystem=strict
+ReadWritePaths={{ rke2_etcd_offsite_mount }} {{ node_exporter_textfile_dir }}
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+LockPersonality=true
+# A dead server must fail the run, not hang it.
+TimeoutStartSec=600

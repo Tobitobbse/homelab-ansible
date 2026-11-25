@@ -1,0 +1,19 @@
+# roles/k8s_tools: kubectl, helm, k9s, kompose and promtool on the control node, each checked against its published checksum. See the role's README.md.
+
+k8s_tools_bin_dir: "~/.local/bin"
+
+# Pinned versions. Keep kubectl within one minor version of the cluster; an empty value takes the current stable release.
+k8s_tools_kubectl_version: ""
+
+k8s_tools_helm_version: ""
+
+k8s_tools_kompose_version: ""
+
+k8s_tools_k9s_version: ""
+
+k8s_tools_promtool_version: ""
+
+# Scratch directory for downloads.
+k8s_tools_download_dir: "~/.cache/k8s_tools"
+
+k8s_tools_kubeconfig: "{{ kubeconfig_path }}"

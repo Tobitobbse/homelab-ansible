@@ -1,0 +1,10 @@
+# roles/log_volume entry point. The role has no single run: each phase is its own task file.
+---
+# import_role with tasks_from picks a phase. Running the role without one would be ambiguous and,
+# for a role that deletes and reboots, dangerous, so it stops.
+- name: Refuse to run the role as a whole
+  ansible.builtin.fail:
+    msg: >-
+      roles/log_volume is entered per phase: import_role with tasks_from set to
+      prepare, activate, adopt, purge or discard_partial (playbooks/log-volume.yml does exactly that, one
+      host at a time). Nothing was done on {{ inventory_hostname }}.

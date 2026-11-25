@@ -1,0 +1,10 @@
+# roles/common: base setup of an Ubuntu VM: disk growth, a data disk found by its stable id, sshd hardening with guards. See the role's README.md.
+---
+# Needed before data_disk.yml, which checks for mkfs.xfs before it partitions.
+- name: Install xfsprogs for the XFS data disk
+  ansible.builtin.apt:
+    name: xfsprogs
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  when: common_data_disk_fstype == 'xfs'

@@ -1,0 +1,80 @@
+# roles/ca_trust: teach a machine to trust the cluster's CA.
+# apt, curl, git, helm and the container runtime verify against the SYSTEM store, not a browser's,
+# so the CA has to be installed there. Run it after the cluster exists: the CA is issued by it.
+# A running container runtime reads the certificate pool once, at start. The role does not restart
+# one for you; do that in a step of your own choosing.
+
+# Checked up front: a name that is not an inventory host otherwise fails deep inside the next
+# task with an unhelpful message about hostvars.
+- name: The control host must be a name from the inventory
+  ansible.builtin.assert:
+    that: ca_trust_control_host in hostvars
+    fail_msg: >-
+      ca_trust_control_host={{ ca_trust_control_host }} is not a host in the inventory, so hostvars has no
+      kubectl_bin or kubeconfig_path for it. Use the inventory name (a host of the control group).
+    quiet: true
+  run_once: true
+
+# Only the PUBLIC certificate is read. The secret also holds the CA's private key, and
+# `--output=json` would carry it through Ansible's variables and logs; a jsonpath on ca.crt
+# prints the one field. argv and single quotes, so the backslash in ca\.crt survives.
+- name: Read the cluster CA certificate
+  ansible.builtin.command:
+    argv:
+      - "{{ hostvars[ca_trust_control_host].kubectl_bin | expanduser }}"
+      - "--namespace={{ ca_trust_namespace }}"
+      - get
+      - secret
+      - "{{ ca_trust_secret }}"
+      - '--output=jsonpath={.data.ca\.crt}'
+  environment:
+    KUBECONFIG: "{{ hostvars[ca_trust_control_host].kubeconfig_path | expanduser }}"
+  # delegate_to, because the machines being configured have no kubeconfig and must not need one.
+  # run_once, because one CA serves all of them.
+  delegate_to: "{{ ca_trust_control_host }}"
+  run_once: true
+  # A delegated task inherits the play's privilege escalation, which would try sudo on the control
+  # node. Reading a secret with kubectl needs no root there.
+  become: false
+  # Runs under --check as well: everything below needs the output, and a dry run that skipped the
+  # read would report a failure a real run does not have.
+  check_mode: false
+  register: _ca_trust_crt_b64
+  changed_when: false
+
+# A missing or empty secret decodes to nothing; installing that would be a silent no-op.
+- name: Refuse to install an empty certificate
+  ansible.builtin.assert:
+    that: _ca_crt | length > 100
+    fail_msg: >-
+      No usable ca.crt in {{ ca_trust_secret }}.
+      Create the CA with cert-manager first.
+  vars:
+    _ca_crt: "{{ _ca_trust_crt_b64.stdout | b64decode }}"
+
+# Only the public half is ever on the machine. A machine that verifies certificates needs the
+# authority's certificate, never its key.
+- name: A directory of its own for a CA that is not system-wide
+  ansible.builtin.file:
+    path: "{{ ca_trust_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: not ca_trust_system_store | bool
+
+# The handler rebuilds the system bundle, and only when the file changed.
+- name: Install the CA
+  ansible.builtin.copy:
+    content: "{{ _ca_trust_crt_b64.stdout | b64decode }}"
+    dest: "{{ ca_trust_dir }}/{{ ca_trust_filename }}"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Rebuild the system trust store
+
+- name: Report
+  ansible.builtin.debug:
+    msg: >-
+      {{ ca_trust_dir }}/{{ ca_trust_filename }} in place. Already-running
+      processes keep the old bundle until they restart — containerd included.

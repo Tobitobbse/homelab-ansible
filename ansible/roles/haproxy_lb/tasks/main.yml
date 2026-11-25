@@ -1,0 +1,159 @@
+# roles/haproxy_lb: an active/passive load balancer pair.
+# keepalived decides WHICH node currently owns the virtual address; HAProxy forwards what arrives
+# there to the cluster. They solve independent halves: keepalived knows nothing about Kubernetes,
+# HAProxy nothing about failover. The only link is a check script that lowers keepalived's priority
+# when HAProxy is not running.
+# Run this before the cluster exists: the first server writes the VIP's name into its certificate
+# and every other node registers through it. HAProxy with all backends down is fine; it refuses
+# connections until one passes its health check.
+
+- name: Require the VRRP password
+  ansible.builtin.assert:
+    that: haproxy_vrrp_password is defined and haproxy_vrrp_password | length in range(1, 9)
+    fail_msg: haproxy_vrrp_password is not set or longer than 8 characters (keepalived's auth_pass); set it in an encrypted vars file.
+    quiet: true
+  no_log: true
+
+- name: Install HAProxy and keepalived
+  ansible.builtin.apt:
+    name: "{{ haproxy_packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+# A load balancer forwards packets that are not addressed to itself, and keepalived moves an
+# address between machines. Both want the box to behave like a router rather than an end host.
+- name: Allow IP forwarding
+  ansible.posix.sysctl:
+    name: net.ipv4.ip_forward
+    value: "1"
+    sysctl_file: /etc/sysctl.d/99-haproxy.conf
+    sysctl_set: true
+    reload: true
+
+# Picked out of one map in group_vars rather than a host_vars file per node, because the values
+# only make sense next to each other: one must be higher than the other by more than the check
+# penalty.
+- name: Determine this node's VRRP priority
+  ansible.builtin.set_fact:
+    haproxy_vrrp_priority: "{{ haproxy_vrrp_priorities[inventory_hostname] | int }}"
+
+# Asked here rather than assumed in a variable, because the answer belongs to the machine. Until
+# the certificate exists the template leaves the listener on plain http. That ordering
+# independence is deliberate: a load balancer that refuses to start because a certificate has
+# not been issued yet would lock you out of the cluster that issues it.
+- name: Look for the stats certificate
+  ansible.builtin.stat:
+    path: "{{ haproxy_stats_tls_cert }}"
+  register: _haproxy_stats_cert
+  when: haproxy_stats_enabled | bool
+
+# `validate` runs the command against a TEMPORARY copy before the real file is replaced (%s is
+# that path). A configuration that does not parse fails the task and leaves /etc/haproxy
+# untouched; without it a typo would be written, the reload would fail, and a broken file would
+# survive the next reboot too. One line, the difference between a failed playbook and an outage.
+- name: Write the HAProxy configuration
+  ansible.builtin.template:
+    src: haproxy.cfg.j2
+    dest: /etc/haproxy/haproxy.cfg
+    owner: root
+    group: root
+    mode: "0644"
+    validate: "haproxy -c -f %s"
+  notify: Reload haproxy
+
+- name: Ensure haproxy is enabled and running
+  ansible.builtin.service:
+    name: haproxy
+    enabled: true
+    state: started
+
+# Mode 0640 and no diff: the file contains the VRRP password, which a diff would print whenever a
+# nearby line changes, and in full on a new node. The changed/ok status still shows.
+- name: Write the keepalived configuration
+  ansible.builtin.template:
+    src: keepalived.conf.j2
+    dest: /etc/keepalived/keepalived.conf
+    owner: root
+    group: root
+    mode: "0640"
+  diff: false
+  notify: Restart keepalived
+
+- name: Ensure keepalived is enabled and running
+  ansible.builtin.service:
+    name: keepalived
+    enabled: true
+    state: started
+
+# Apply pending changes now rather than at the end of the play, so the verification below tests
+# what was just written.
+- name: Apply pending configuration changes
+  ansible.builtin.meta: flush_handlers
+
+# Wait for the outcome, not a guessed number of seconds: the stats port answering ON the virtual
+# address proves that some node has taken it and HAProxy serves on it. Immediately after a
+# keepalived restart the address may be on neither node, because the election is not finished.
+# Made from the control node, i.e. from where a real client would come.
+# Not in --check: nothing was reloaded, and on a machine where HAProxy is not installed yet
+# this step would hang for the whole timeout and sink the dry run.
+- name: Wait for the virtual IP to answer
+  ansible.builtin.wait_for:
+    host: "{{ k8s_vip }}"
+    port: 6443
+    timeout: 60
+  delegate_to: localhost
+  become: false
+  run_once: true
+  when: haproxy_stats_enabled and not ansible_check_mode
+
+# Exactly one node of the pair must report the address. This task never fails on its own; it
+# collects the answer for the assertion below. It only reads, so it runs in --check: skipped,
+# it would leave the flag false on both nodes and the assertion would report a held-by-zero
+# state that does not exist.
+- name: Check whether this node currently holds the VIP
+  ansible.builtin.command: "ip -4 -oneline addr show dev {{ ansible_facts.default_ipv4.interface }}"
+  register: _ip_addrs
+  changed_when: false
+  check_mode: false
+
+- name: Record VIP ownership
+  ansible.builtin.set_fact:
+    _holds_vip: "{{ k8s_vip in _ip_addrs.stdout }}"
+
+# run_once over facts of the whole group is how to assert something about the GROUP rather than
+# each host. Only hosts in this play are counted: a play over the whole group must find exactly
+# one holder, a play over part of it at most one, because a partial run cannot see where the VIP
+# is, only that it is not held twice.
+# In --check this is reported instead of asserted (next task): a dry run often meets machines
+# where keepalived never started, where "nobody holds it" is the truth, and an abort would
+# prevent the preview the dry run was for.
+- name: Assert that exactly one load balancer holds the VIP
+  ansible.builtin.assert:
+    that:
+      - >-
+        (ansible_play_hosts_all | map('extract', hostvars) | map(attribute='_holds_vip', default=false) | map('bool') | select | list | length) == 1 or
+        ((ansible_play_hosts_all | map('extract', hostvars) | map(attribute='_holds_vip', default=false) | map('bool') | select | list | length) == 0 and ansible_play_hosts_all | length < groups['load_balancers'] | length)
+    fail_msg: >-
+      {{ k8s_vip }} is held by
+      {{ ansible_play_hosts_all | map('extract', hostvars) | map(attribute='_holds_vip', default=false) | map('bool') | select | list | length }}
+      of {{ ansible_play_hosts_all | length }} load balancers in this run
+      ({{ groups['load_balancers'] | length }} in the group) — expected exactly one
+      (a run limited to part of the group may find none).
+      Zero usually means keepalived did not start; two means the VRRP
+      advertisements are not reaching each other (check virtual_router_id,
+      the auth password, and that both nodes are on the same VLAN).
+    success_msg: "{{ k8s_vip }} is not held twice."
+  run_once: true
+  when: not ansible_check_mode
+
+- name: Report VIP ownership in check mode instead of failing on it
+  ansible.builtin.debug:
+    msg: >-
+      {{ k8s_vip }} is held by
+      {{ ansible_play_hosts_all | map('extract', hostvars) | map(attribute='_holds_vip', default=false) | map('bool') | select | list | length }}
+      of the {{ ansible_play_hosts_all | length }} load balancers in this run
+      (expected: exactly one). A dry run only reports it; a real run stops
+      here.
+  run_once: true
+  when: ansible_check_mode

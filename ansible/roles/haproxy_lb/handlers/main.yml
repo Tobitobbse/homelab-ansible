@@ -1,0 +1,16 @@
+# roles/haproxy_lb: a HAProxy and keepalived pair with one virtual address, never taken down before the pair has settled. See the role's README.md.
+# Reloaded, not restarted. `systemctl reload haproxy` starts a new process with the new
+# configuration and lets the old one finish the connections it holds; a restart would drop every
+# open kubectl watch. For the component whose whole job is to be transparent, that matters.
+- name: Reload haproxy
+  ansible.builtin.service:
+    name: haproxy
+    state: reloaded
+
+# keepalived re-reads its configuration only at start, so it has to restart. A restart on the
+# MASTER briefly hands the VIP to the backup and takes it back: a short blip, and a free
+# failover test.
+- name: Restart keepalived
+  ansible.builtin.service:
+    name: keepalived
+    state: restarted

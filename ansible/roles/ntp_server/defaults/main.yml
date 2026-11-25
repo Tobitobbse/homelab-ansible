@@ -1,0 +1,35 @@
+# roles/ntp_server: defaults.
+---
+
+# Which networks may ask this host for the time: those of its clients, plus the network the
+# control node is in, so the probe at the end of the role can ask the server like a client.
+# A single device is better listed as a /32 than by opening its whole network.
+#
+# This is not optional: chrony DISCARDS a request from an address outside `allow` without an
+# answer and without a log line, so a server can pass a socket check while answering nobody.
+# Open the firewall for UDP 123 from the same networks.
+ntp_server_allow_networks:
+  - 192.0.2.0/24
+
+# Upstream sources, ADDED to whatever the shipped chrony.conf already brings. Debian's
+# /etc/chrony/chrony.conf carries a pool line itself; repeating it would only make chronyd poll
+# the same servers twice. The role asserts that the main config really supplies sources instead
+# of trusting this paragraph.
+ntp_server_upstream_pools: []
+
+# Single hosts use `server`, not `pool`: a pool directive expects a name that resolves to many
+# addresses. Any reachable NTP servers work; the pool is the default.
+ntp_server_upstream_servers:
+  - 0.pool.ntp.org
+  - 1.pool.ntp.org
+
+# Serve time even while this host has not yet synchronised upstream. Stratum 10 is low enough
+# that any real source wins, but it keeps clients on a plausible clock during an outage of the
+# upstream connection instead of none at all. Clients treat this stratum as "upstream lost".
+ntp_server_local_stratum: 10
+
+# How long the probe at the end waits for a freshly restarted chronyd to get its upstream back
+# before the run fails (retries x delay seconds). A restart discards every sample, so a healthy
+# server needs a few seconds with `iburst`; minutes mean a server that cannot reach its upstream.
+ntp_server_probe_retries: 10
+ntp_server_probe_delay: 15

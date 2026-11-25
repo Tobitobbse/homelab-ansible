@@ -1,0 +1,77 @@
+# roles/common: base setup of an Ubuntu VM: disk growth, a data disk found by its stable id, sshd hardening with guards. See the role's README.md.
+---
+
+# The udev rule matches only virtual QEMU disks, so the physical disks of a bare-metal host keep their own timeout.
+- name: Keep the disk timeout across boots and hot-plugged disks
+  ansible.builtin.copy:
+    dest: /etc/udev/rules.d/60-virtual-disk-timeout.rules
+    content: |
+      ACTION=="add|change", SUBSYSTEM=="scsi", ENV{DEVTYPE}=="scsi_device", ATTR{type}=="0", ATTR{vendor}=="QEMU*", ATTR{model}=="QEMU HARDDISK*", ATTR{timeout}="{{ common_disk_timeout_seconds }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+# The script reports a change itself with exit code 10. It runs in --check as well, with a WOULD SET branch that writes nothing.
+- name: Set the timeout on the virtual disks that exist now
+  ansible.builtin.shell: |
+    set -eu
+    rc=0
+    for d in /sys/block/sd*/device; do
+      [ -r "$d/vendor" ] || continue
+      case "$(cat "$d/vendor")" in QEMU*) ;; *) continue ;; esac
+      case "$(cat "$d/model")" in "QEMU HARDDISK"*) ;; *) continue ;; esac
+      dev=$(basename "$(dirname "$d")")
+      now=$(cat "$d/timeout")
+      [ "$now" = "{{ common_disk_timeout_seconds }}" ] && continue
+      rc=10
+      {% if ansible_check_mode %}
+      echo "WOULD SET: $dev $now -> {{ common_disk_timeout_seconds }}"
+      {% else %}
+      echo "{{ common_disk_timeout_seconds }}" > "$d/timeout"
+      echo "SET: $dev $now -> {{ common_disk_timeout_seconds }}"
+      {% endif %}
+    done
+    exit $rc
+  args:
+    executable: /bin/bash
+  register: _disk_timeout
+  changed_when: _disk_timeout.rc == 10
+  failed_when: _disk_timeout.rc not in [0, 10]
+  check_mode: false
+
+# Read the value back from sysfs after writing it.
+- name: Read the timeout of every virtual disk back
+  ansible.builtin.shell: |
+    set -eu
+    for d in /sys/block/sd*/device; do
+      [ -r "$d/vendor" ] || continue
+      case "$(cat "$d/vendor")" in QEMU*) ;; *) continue ;; esac
+      case "$(cat "$d/model")" in "QEMU HARDDISK"*) ;; *) continue ;; esac
+      echo "$(basename "$(dirname "$d")") $(cat "$d/timeout")"
+    done
+  args:
+    executable: /bin/bash
+  register: _disk_timeout_now
+  changed_when: false
+  check_mode: false
+
+# An empty list also fails: a host where no virtual disk could be read was not verified.
+- name: Fail if a virtual disk still has another timeout
+  ansible.builtin.assert:
+    that:
+      - _disk_timeout_now.stdout_lines | length > 0
+      - _disk_timeout_now.stdout_lines | reject('search', ' ' ~ common_disk_timeout_seconds ~ '$') | list | length == 0
+    fail_msg: >-
+      {{ inventory_hostname }}: virtual disk timeouts are
+      {{ _disk_timeout_now.stdout_lines | join(', ') or 'not readable (no QEMU disk found)' }},
+      wanted {{ common_disk_timeout_seconds }} s. A disk left at 30 s is the one
+      that turns a host-side stall into a hung guest.
+    success_msg: "{{ inventory_hostname }}: {{ _disk_timeout_now.stdout_lines | join(', ') }} s"
+  when: not ansible_check_mode
+
+- name: Report the virtual disk timeouts in check mode instead of asserting
+  ansible.builtin.debug:
+    msg: >-
+      Check mode — today {{ _disk_timeout_now.stdout_lines | join(', ') }};
+      {{ _disk_timeout.stdout_lines | join('; ') or 'nothing to change' }}.
+  when: ansible_check_mode

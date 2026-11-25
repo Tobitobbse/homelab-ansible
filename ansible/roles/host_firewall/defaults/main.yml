@@ -1,0 +1,18 @@
+# roles/host_firewall: an nftables input allowlist that cannot lock out the SSH session applying it. See the role's README.md.
+---
+
+# The allowlist, per host or group. Each entry: name ([a-z0-9_]), port, proto (default tcp) and sources (addresses or networks).
+# Exactly one entry must open port 22, and the address this run connects from must be in it.
+host_firewall_allow: []
+
+# How long a new ruleset may stand without a new SSH connection proving that it lets you in. Longer than a reconnect takes, short enough to recover quickly.
+host_firewall_rollback_seconds: 120
+
+# A rate-limited log line for dropped packets: enough to see what a ruleset blocks, too little to flood the journal.
+host_firewall_log_drops: true
+
+# true keeps source addresses out of task output and diffs (they are replaced by a placeholder).
+host_firewall_hide_addresses: false
+
+# Site-specific text appended to failure messages, for example how to reach the machine out of band. Empty uses the generic advice.
+host_firewall_failure_advice: ""

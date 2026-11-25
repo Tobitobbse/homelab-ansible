@@ -1,0 +1,56 @@
+# Optional pieces, one play each. Every play is tagged `never`: a run does nothing unless you name
+# the tag of the piece you have, for example:
+#   ansible-playbook playbooks/optional.yml --tags etcd-backup --check --diff
+#   ansible-playbook playbooks/optional.yml --tags etcd-backup
+
+- name: Copy the etcd snapshots and the cluster CA to an NFS server
+  hosts: rke2_servers
+  become: true
+  tags: [never, etcd-backup]
+  roles:
+    - rke2_etcd_offsite
+
+- name: Watch etcd for a process stuck behind a full pipe
+  hosts: rke2_servers
+  become: true
+  tags: [never, etcd-watchdog]
+  roles:
+    - rke2_etcd_unwedge
+
+- name: Local-path storage for a single-node cluster
+  hosts: rke2_servers[0]
+  become: true
+  tags: [never, local-path]
+  roles:
+    - local_path_storage
+
+- name: The hypervisor's guest agent on the virtual machines
+  hosts: all:!control:!hypervisors:!qdevice:!backup_servers
+  become: true
+  tags: [never, guest-agent]
+  roles:
+    - qemu_guest_agent
+
+- name: A quorum witness for a two-node hypervisor cluster
+  hosts: qdevice
+  become: true
+  tags: [never, qdevice]
+  roles:
+    - qdevice_witness
+
+# The host_firewall allowlist covers the host's input chain only: ports a container publishes
+# bypass it through Docker's forwarding, so filter them in the DOCKER-USER chain or bind them to
+# 127.0.0.1 or an allowed interface.
+- name: Docker from the vendor's apt repository
+  hosts: firewalled
+  become: true
+  tags: [never, docker]
+  roles:
+    - docker
+
+- name: The verify job on the backup server
+  hosts: backup_servers
+  become: true
+  tags: [never, backup-verify]
+  roles:
+    - pbs_verify_job

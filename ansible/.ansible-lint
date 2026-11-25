@@ -1,0 +1,15 @@
+# ansible-lint for this repository. Every skip says why; everything else is the default profile.
+offline: true
+skip_list:
+  # The rke2_* roles share cluster-wide names (rke2_version, rke2_token, rke2_bin_dir …) on purpose:
+  # the server and the agent role and the inventory must agree on one name, not on three prefixes.
+  - var-naming[no-role-prefix]
+  # Task names carry the item they act on ({{ apt_signing_key_label }}), so a run log says which key
+  # or which bundle a line is about.
+  - name[template]
+  # `systemctl is-active` / `systemctl start --wait` read or run a unit once; the systemd module
+  # cannot report the state without changing it.
+  - command-instead-of-module
+warn_list:
+  - yaml[line-length]   # two long URLs with checksums; splitting them makes them harder to compare
+  - jinja[spacing]

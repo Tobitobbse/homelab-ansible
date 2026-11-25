@@ -1,0 +1,152 @@
+# playbooks/update.yml: package updates one host at a time, never on the hypervisors, the witness or the control node.
+- name: System updates on every managed VM except the control node
+  hosts: all:!control:!hypervisors
+  become: true
+
+  # One host at a time: an upgrade that goes wrong stops at one machine, and a service that needs a quorum never loses two members together.
+  serial: 1
+  # A host that is down is skipped instead of aborting the run; the closing play reports what failed.
+  ignore_unreachable: true
+  # A failed host never stops the rest. The rescue section below records the failure and the summary at the end names the host.
+  max_fail_percentage: 100
+
+  pre_tasks:
+    # The guard looks at what is installed, not at inventory groups, so a wrong group can never send an upgrade to a hypervisor.
+    # The tag keeps it from being skipped by a tag selection.
+    - name: Look for Proxmox VE, the quorum witness daemon and Proxmox Backup Server
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - /usr/bin/pveversion
+        - /usr/bin/corosync-qnetd
+        - /usr/sbin/proxmox-backup-manager
+        - /usr/bin/proxmox-backup-manager
+      register: _metal
+      tags: [always]
+
+    # `upgrade: safe` is the wrong tool for these products (they are upgraded with a full upgrade) and a careless restart can break quorum.
+    # So the playbook stops on them before it changes anything.
+    - name: Refuse to upgrade a hypervisor, the quorum witness or the backup server
+      ansible.builtin.assert:
+        that: _metal.results | selectattr('stat.exists') | list | length == 0
+        fail_msg: >-
+          {{ inventory_hostname }} has
+          {{ _metal.results | selectattr('stat.exists') | map(attribute='item') | join(' and ') }}.
+          It is a Proxmox node, the quorum witness or the backup server, and
+          this playbook runs a `safe` apt upgrade — wrong for every Proxmox
+          product (they need full-upgrade) and dangerous for quorum. Nothing
+          was changed on it. Update them one node at a time with a full upgrade.
+        quiet: true
+      tags: [always]
+
+  tasks:
+    # block/rescue/always: a failure is caught and remembered, and the reboot check and the final summary still cover that host.
+    - name: Patch this host
+      block:
+        # changed_when: false, because refreshing the index is not a change to the host.
+        - name: Refresh the package index
+          ansible.builtin.apt:
+            update_cache: true
+          changed_when: false
+          tags: [update, apt]
+
+        # `safe` never installs new packages and never removes any: it only upgrades what can be upgraded in place.
+        - name: Upgrade the installed packages
+          ansible.builtin.apt:
+            upgrade: safe
+          register: _upgrade
+          tags: [update, apt]
+
+        - name: Remove packages nothing depends on any more
+          ansible.builtin.apt:
+            autoremove: true
+          register: _autoremove
+          tags: [update, apt]
+
+      rescue:
+        # The fact is read by the summary play at the end through hostvars.
+        - name: Remember that this host could not be patched
+          ansible.builtin.set_fact:
+            _patch_failed: true
+          tags: [update, apt]
+
+        - name: Say what failed, with the task and the message
+          ansible.builtin.debug:
+            msg: >-
+              {{ inventory_hostname_short }}: PATCHING FAILED in
+              "{{ ansible_failed_task.name | default('unknown task') }}" —
+              {{ ansible_failed_result.msg | default('no message') }}.
+              The run continues on the other hosts.
+          tags: [update, apt]
+
+      always:
+        # Read-only, so it also runs after a failed upgrade: a half-finished run may still have left a reboot pending.
+        - name: Check whether a reboot is pending
+          ansible.builtin.stat:
+            path: /var/run/reboot-required
+          register: _reboot
+          changed_when: false
+          tags: [update, reboot-check]
+
+        # failed_when: false: the list file is optional; the stat above is what counts.
+        - name: Read which packages asked for it
+          ansible.builtin.slurp:
+            src: /var/run/reboot-required.pkgs
+          register: _reboot_pkgs
+          when: _reboot.stat.exists | default(false)
+          failed_when: false
+          changed_when: false
+          tags: [update, reboot-check]
+
+        - name: What happened here
+          ansible.builtin.debug:
+            msg: >-
+              {{ [inventory_hostname_short
+                  ~ ': patched=' ~ ('NO' if _patch_failed | default(false) else 'yes')
+                  ~ ', upgraded=' ~ ('yes' if _upgrade.changed | default(false) else 'no')
+                  ~ ', autoremoved=' ~ ('yes' if _autoremove.changed | default(false) else 'no')
+                  ~ ', reboot=' ~ ('REQUIRED' if _reboot.stat.exists | default(false) else 'no')]
+                 + (['  waiting on: ' ~ (_reboot_pkgs.content | b64decode | trim | split('\n') | unique | join(', '))]
+                    if _reboot.stat.exists | default(false) and _reboot_pkgs.content is defined else []) }}
+          tags: [update, reboot-check]
+
+# A second play on the same hosts, without facts and without privilege, that prints one summary for the whole run.
+- name: What the patch run found
+  hosts: all:!control:!hypervisors
+  gather_facts: false
+  become: false
+
+  tasks:
+    # Only the first host of the play prints the summary, so it appears once instead of once per host. ansible_play_hosts plus hostvars is how a play reads what the other hosts found.
+    - name: Which hosts could not be patched
+      ansible.builtin.debug:
+        msg: >-
+          {{ ['PATCHING FAILED on: ' ~ (_failed | join(', ')),
+              'Read the per-host message above.']
+             if _failed else ['Every reachable host was patched.'] }}
+      vars:
+        _failed: >-
+          {{ ansible_play_hosts | map('extract', hostvars)
+             | selectattr('_patch_failed', 'defined')
+             | selectattr('_patch_failed')
+             | map(attribute='inventory_hostname') | list }}
+      when: inventory_hostname == ansible_play_hosts | first
+      tags: [update, apt]
+
+    # The `defined` filters are needed: a host that skipped the stat (partial tag selection, unreachable) has no _reboot variable at all, and reaching into it would fail the summary.
+    - name: Which hosts want a reboot
+      ansible.builtin.debug:
+        msg: >-
+          {{ ['Reboot pending on: ' ~ (_pending | join(', ')),
+              'Reboot them with playbooks/reboot.yml:',
+              '  ansible-playbook playbooks/reboot.yml --limit <host>',
+              'It reboots one at a time behind a Ready and a Longhorn gate.']
+             if _pending else ['No host needs a reboot.'] }}
+      vars:
+        _pending: >-
+          {{ ansible_play_hosts | map('extract', hostvars)
+             | selectattr('_reboot', 'defined')
+             | selectattr('_reboot.stat.exists')
+             | map(attribute='inventory_hostname') | list }}
+      when: inventory_hostname == ansible_play_hosts | first
+      tags: [update, reboot-check]

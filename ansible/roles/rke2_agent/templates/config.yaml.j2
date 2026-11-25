@@ -1,0 +1,39 @@
+#jinja2: trim_blocks: True, lstrip_blocks: True
+# roles/rke2_agent: RKE2 worker nodes joining through a fixed registration address. See the role's README.md.
+
+# Workers register through the fixed address, never a single server.
+server: "https://{{ rke2_api_host }}:{{ rke2_supervisor_port }}"
+token: "{{ rke2_token }}"
+
+{% if rke2_expose_metrics %}
+kube-proxy-arg:
+  - "metrics-bind-address=0.0.0.0"
+{% endif %}
+
+# Reservations and thresholds; the image garbage collection marks are always explicit on workers.
+kubelet-arg:
+  - "kube-reserved=cpu={{ rke2_kube_reserved_cpu }},memory={{ rke2_kube_reserved_memory }}"
+  - "system-reserved=cpu={{ rke2_system_reserved_cpu }},memory={{ rke2_system_reserved_memory }}"
+  - "eviction-hard=memory.available<{{ rke2_eviction_hard_memory }},nodefs.available<{{ rke2_eviction_hard_nodefs }},nodefs.inodesFree<{{ rke2_eviction_hard_nodefs_inodes }}"
+  - "eviction-minimum-reclaim=nodefs.available={{ rke2_eviction_minimum_reclaim }},imagefs.available={{ rke2_eviction_minimum_reclaim }}"
+  - "image-gc-high-threshold={{ rke2_image_gc_high_percent }}"
+  - "image-gc-low-threshold={{ rke2_image_gc_low_percent }}"
+{% if artifact_proxy_enabled | bool and artifact_proxy_strict | bool %}
+
+disable-default-registry-endpoint: true
+{% endif %}
+# Optional per-node taints and labels from the inventory.
+{% if rke2_node_taints | length > 0 %}
+
+node-taint:
+{% for t in rke2_node_taints %}
+  - "{{ t }}"
+{% endfor %}
+{% endif %}
+{% if rke2_node_labels | length > 0 %}
+
+node-label:
+{% for l in rke2_node_labels %}
+  - "{{ l }}"
+{% endfor %}
+{% endif %}

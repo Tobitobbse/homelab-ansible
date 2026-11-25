@@ -1,0 +1,13 @@
+# roles/apt_hashicorp defaults.
+---
+
+# The pin for the vendor's signing key. A rotation is a reviewed change to this line, confirmed from a
+# second source (keyserver by full fingerprint, the vendor's announcement), never copied from the download.
+hashicorp_apt_key_fingerprint: "D55C0D1AC78A8D8126CB631CFC9CA96ACA026560"
+# Where the binary keyring goes; the repository entry points at it with Signed-By.
+hashicorp_apt_keyring: /usr/share/keyrings/hashicorp-archive-keyring.gpg
+
+# Key and repository come from one base URL, defined in the inventory's group_vars. Point it at the
+# vendor or at a caching mirror; the pin above decides whether the key is accepted either way.
+hashicorp_apt_key_url: "{{ artifact_base_hashicorp_apt }}/gpg"
+hashicorp_apt_uri: "{{ artifact_base_hashicorp_apt }}"

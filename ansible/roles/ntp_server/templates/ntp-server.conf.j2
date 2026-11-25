@@ -1,0 +1,19 @@
+# Written by roles/ntp_server. Do not edit on the host: the next run overwrites it.
+# This file lands in /etc/chrony/conf.d/, which the distribution's chrony.conf pulls in with
+# `confdir`. The main config is deliberately NOT replaced: it differs between releases, and a
+# template of it would drift with every upgrade.
+
+{% for pool in ntp_server_upstream_pools %}
+pool {{ pool }} iburst
+{% endfor %}
+{% for srv in ntp_server_upstream_servers %}
+server {{ srv }} iburst
+{% endfor %}
+
+{% for net in ntp_server_allow_networks %}
+allow {{ net }}
+{% endfor %}
+
+# Answer even when upstream is unreachable, at a stratum low enough that any real source takes
+# precedence the moment it comes back.
+local stratum {{ ntp_server_local_stratum }}

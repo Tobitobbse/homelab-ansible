@@ -1,0 +1,26 @@
+#jinja2: trim_blocks: True, lstrip_blocks: True
+# roles/node_exporter: node_exporter with textfile collectors for installed packages and failed units. See the role's README.md.
+[Unit]
+Description=Read the installed Debian/Ubuntu packages into node_exporter's textfile directory
+After=local-fs.target
+
+[Service]
+# Runs as root because dpkg-query may read files only root can, but in a locked-down sandbox: no network, a read-only filesystem except the output directory.
+Type=oneshot
+ExecStart={{ node_exporter_dpkg_script }}
+Environment="DPKG_OUTPUT={{ node_exporter_dpkg_metrics_file }}"
+Environment="DPKG_QUERY=/usr/bin/dpkg-query"
+User=root
+ProtectSystem=strict
+ReadWritePaths={{ node_exporter_dpkg_metrics_file | dirname }}
+ProtectHome=true
+PrivateTmp=true
+PrivateNetwork=true
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

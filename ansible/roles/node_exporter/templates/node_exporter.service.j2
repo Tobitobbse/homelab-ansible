@@ -1,0 +1,46 @@
+#jinja2: trim_blocks: True, lstrip_blocks: True
+# roles/node_exporter: node_exporter with textfile collectors for installed packages and failed units. See the role's README.md.
+[Unit]
+Description=Prometheus node_exporter
+Documentation=https://github.com/prometheus/node_exporter
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Runs unprivileged; the options at the bottom restrict what the process can touch even if it were compromised.
+User=node_exporter
+Group=node_exporter
+Type=simple
+ExecStart=/usr/local/bin/node_exporter \
+  --web.listen-address={{ node_exporter_listen_address }}:{{ node_exporter_port }} \
+{% for c in node_exporter_collectors_enable %}
+  --collector.{{ c }} \
+{% endfor %}
+{% if 'textfile' in node_exporter_collectors_enable %}
+  --collector.textfile.directory={{ node_exporter_textfile_dir }} \
+{% endif %}
+{% for c in node_exporter_collectors_disable + node_exporter_collectors_disable_extra %}
+  --no-collector.{{ c }} \
+{% endfor %}
+{% if 'systemd' in node_exporter_collectors_enable and node_exporter_systemd_restarts_metrics | bool %}
+  --collector.systemd.enable-restarts-metrics \
+{% endif %}
+  --collector.systemd.unit-include="({{ node_exporter_systemd_units | join('|') }})\.service"
+
+# Restarted whatever the reason; a pause between attempts keeps a crash loop from spinning.
+Restart=always
+RestartSec=10
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,124 @@
+# roles/local_path_storage: the local-path provisioner for a single-node cluster, on its own data disk. See the role's README.md.
+
+- name: Require the provisioner and helper image versions you tested
+  ansible.builtin.assert:
+    that:
+      - local_path_storage_version | length > 0
+      - local_path_storage_helper_image | length > 0
+    fail_msg: >-
+      Set local_path_storage_version (a release of rancher/local-path-provisioner whose deploy manifest
+      matches templates/local-path-storage.yaml.j2) and local_path_storage_helper_image.
+    quiet: true
+
+# Volumes must not land on the root file system next to the cluster's own state. Read-only,
+# so it runs in --check as well.
+- name: Is the volume directory a mount point of its own?
+  ansible.builtin.command:
+    argv: [mountpoint, -q, "{{ local_path_storage_path }}"]
+  register: _lps_mountpoint
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+# In a dry run an earlier role may not have mounted the disk yet; say so instead of failing.
+- name: Report the mount in a dry run, where the data disk may not be mounted yet
+  ansible.builtin.debug:
+    msg: >-
+      {{ local_path_storage_path }} is {{ '' if _lps_mountpoint.rc == 0 else 'NOT ' }}a
+      mount point on {{ inventory_hostname }}. A real run
+      {{ 'would continue' if _lps_mountpoint.rc == 0 else 'would stop here — in a dry run roles/common has not mounted the data disk either' }}.
+  when: ansible_check_mode
+
+# A hard stop, not a warning: moving volumes off the root file system later means copying data.
+- name: Refuse to put volumes on the root file system
+  ansible.builtin.assert:
+    that: _lps_mountpoint.rc == 0
+    fail_msg: >-
+      {{ local_path_storage_path }} is not a mount point on {{ inventory_hostname }}.
+      Volumes would land on the root file system next to etcd. Expected: the
+      data disk (the VM's second disk)
+      formatted and mounted by roles/common with label
+      {{ common_data_disk_label | default('?') }}. Check `lsblk -f` on the node.
+    success_msg: "{{ local_path_storage_path }} is its own file system."
+  when: not ansible_check_mode
+
+# RKE2 applies every manifest in its server manifests directory and re-applies it when the
+# file changes, so there is no helm release and no kubectl call here. Mode 0600: root only.
+- name: Hand the manifest to RKE2
+  ansible.builtin.template:
+    src: local-path-storage.yaml.j2
+    dest: "{{ local_path_storage_manifest_dir }}/local-path-storage.yaml"
+    owner: root
+    group: root
+    mode: "0600"
+  register: _lps_manifest
+
+# The manifest is applied asynchronously by RKE2; poll until the Deployment is up.
+- name: Wait for the provisioner to be rolled out
+  ansible.builtin.command:
+    argv:
+      - "{{ rke2_bin_dir }}/kubectl"
+      - --kubeconfig={{ rke2_kubeconfig }}
+      - -n
+      - local-path-storage
+      - rollout
+      - status
+      - deployment/local-path-provisioner
+      - --timeout=30s
+  register: _lps_rollout
+  until: _lps_rollout.rc == 0
+  retries: 20
+  delay: 15
+  changed_when: false
+  when: not ansible_check_mode
+
+# Read-only, so it also runs in --check.
+- name: Read the StorageClasses back
+  ansible.builtin.command:
+    argv:
+      - "{{ rke2_bin_dir }}/kubectl"
+      - --kubeconfig={{ rke2_kubeconfig }}
+      - get
+      - storageclass
+      - --no-headers
+      - -o
+      - custom-columns=NAME:.metadata.name,DEFAULT:.metadata.annotations.storageclass\.kubernetes\.io/is-default-class,RECLAIM:.reclaimPolicy
+  register: _lps_sc
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+# Two defaults make the class of every unnamed claim a coin toss. The reclaim policy is
+# checked too: Delete removes the data of a volume the moment its claim goes away.
+- name: Exactly one default StorageClass, and it is this one
+  ansible.builtin.assert:
+    that:
+      - _lps_sc.rc == 0
+      - _lps_defaults == [local_path_storage_class]
+      - _lps_reclaim == [local_path_storage_reclaim_policy]
+    fail_msg: >-
+      kubectl said (rc={{ _lps_sc.rc }}): {{ _lps_sc.stdout_lines | default([]) }}
+      {{ _lps_sc.stderr | default('') }}. Expected exactly one default,
+      {{ local_path_storage_class }}, with reclaimPolicy
+      {{ local_path_storage_reclaim_policy }}. Two defaults make every PVC's
+      class a coin toss; a class with Delete runs rm -rf on a volume the moment
+      its claim is removed.
+    success_msg: >-
+      {{ local_path_storage_class }} is the only default StorageClass,
+      reclaimPolicy {{ _lps_reclaim | first }}.
+  vars:
+    _lps_rows: "{{ _lps_sc.stdout_lines | default([]) | map('split') | list }}"
+    _lps_defaults: "{{ _lps_rows | selectattr('1', 'equalto', 'true') | map(attribute='0') | list }}"
+    _lps_reclaim: "{{ _lps_rows | selectattr('0', 'equalto', local_path_storage_class) | map(attribute='2') | list }}"
+  when: not ansible_check_mode
+
+# An end-to-end probe (see probe.yml). Skipped in --check, because it creates objects.
+- name: Write, read back and remove a file through a real claim
+  ansible.builtin.include_tasks:
+    file: probe.yml
+    apply:
+      tags: [storage, storage_probe]
+  when:
+    - local_path_storage_probe | bool
+    - not ansible_check_mode
+  tags: [storage_probe]

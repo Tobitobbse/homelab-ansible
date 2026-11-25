@@ -1,0 +1,11 @@
+# What runs on the cluster once playbooks/rke2.yml has built it. The role renders its values, diffs,
+# then applies, and reads its settings back from the cluster.
+#   ansible-playbook playbooks/cluster-addons.yml --check --diff
+#   ansible-playbook playbooks/cluster-addons.yml
+
+- name: Longhorn, applied from the control node
+  hosts: control
+  gather_facts: true
+  roles:
+    - role: longhorn
+      tags: [longhorn]

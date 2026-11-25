@@ -1,0 +1,32 @@
+# roles/common: base setup of an Ubuntu VM: disk growth, a data disk found by its stable id, sshd hardening with guards. See the role's README.md.
+---
+- name: Check if the data disk device exists
+  ansible.builtin.stat:
+    path: "{{ common_data_disk_device }}"
+  register: _data_disk
+
+- name: Check whether the data disk already carries a signature
+  ansible.builtin.command: "blkid {{ common_data_disk_device }}"
+  register: _data_disk_blkid
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  when: _data_disk.stat.exists
+
+- name: Create GPT partition table on the data disk
+  ansible.builtin.command: "parted -s {{ common_data_disk_device }} mklabel gpt"
+  when:
+    - _data_disk.stat.exists
+    - _data_disk_blkid.rc != 0
+
+- name: Create a single partition spanning the whole data disk
+  ansible.builtin.command: "parted -s {{ common_data_disk_device }} mkpart primary ext4 0% 100%"
+  when:
+    - _data_disk.stat.exists
+    - _data_disk_blkid.rc != 0
+
+- name: Format the data partition as ext4
+  ansible.builtin.command: "mkfs.ext4 -L {{ common_data_disk_label }} {{ common_data_disk_device }}1"
+  when:
+    - _data_disk.stat.exists
+    - _data_disk_blkid.rc != 0

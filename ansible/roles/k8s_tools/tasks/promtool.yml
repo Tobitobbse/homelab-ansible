@@ -1,0 +1,96 @@
+# roles/k8s_tools: kubectl, helm, k9s, kompose and promtool on the control node, each checked against its published checksum. See the role's README.md.
+
+# Version check first so an up-to-date host downloads nothing.
+- name: Ask the installed promtool for its version
+  ansible.builtin.command:
+    argv:
+      - "{{ k8s_tools_bin_dir | expanduser }}/promtool"
+      - --version
+  register: _promtool_installed
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Decide whether promtool needs installing
+  ansible.builtin.set_fact:
+    _promtool_install: >-
+      {{ ('promtool, version ' ~ k8s_tools_promtool_version ~ ' ')
+         not in (_promtool_installed.stdout | default('')) }}
+
+# Download, verify against the published checksum list, unpack only the one binary, remove the archive.
+- name: Install promtool {{ k8s_tools_promtool_version }}
+  when: _promtool_install | bool
+  block:
+    - name: Fetch the published Prometheus checksums
+      ansible.builtin.uri:
+        url: "{{ artifact_base_github }}/prometheus/prometheus/releases/download/v{{ k8s_tools_promtool_version }}/sha256sums.txt"
+        return_content: true
+      register: _promtool_sums
+      check_mode: false
+
+    - name: Extract the checksum for the linux-amd64 archive
+      ansible.builtin.set_fact:
+        _promtool_sha: >-
+          {{ (_promtool_sums.content.splitlines()
+              | select('search', ' prometheus-' ~ (k8s_tools_promtool_version | regex_escape) ~ '\.linux-amd64\.tar\.gz$')
+              | first).split()[0] }}
+
+    - name: Create the download directory
+      ansible.builtin.file:
+        path: "{{ k8s_tools_download_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Download the Prometheus archive
+      ansible.builtin.get_url:
+        url: "{{ artifact_base_github }}/prometheus/prometheus/releases/download/v{{ k8s_tools_promtool_version }}/prometheus-{{ k8s_tools_promtool_version }}.linux-amd64.tar.gz"
+        dest: "{{ k8s_tools_download_dir }}/prometheus-{{ k8s_tools_promtool_version }}.linux-amd64.tar.gz"
+        checksum: "sha256:{{ _promtool_sha }}"
+        mode: "0600"
+      when: not ansible_check_mode
+
+    - name: Unpack only promtool
+      ansible.builtin.unarchive:
+        src: "{{ k8s_tools_download_dir | expanduser }}/prometheus-{{ k8s_tools_promtool_version }}.linux-amd64.tar.gz"
+        dest: "{{ k8s_tools_bin_dir | expanduser }}"
+        remote_src: true
+        extra_opts:
+          - --strip-components=1
+          - "prometheus-{{ k8s_tools_promtool_version }}.linux-amd64/promtool"
+        mode: "0755"
+      when: not ansible_check_mode
+
+    - name: Delete the archive
+      ansible.builtin.file:
+        path: "{{ k8s_tools_download_dir }}/prometheus-{{ k8s_tools_promtool_version }}.linux-amd64.tar.gz"
+        state: absent
+
+    - name: Read the version back from the installed binary
+      ansible.builtin.command:
+        argv:
+          - "{{ k8s_tools_bin_dir | expanduser }}/promtool"
+          - --version
+      register: _promtool_after
+      changed_when: false
+      when: not ansible_check_mode
+
+    # Read-back of the installed binary, not trust in the unpack step.
+    - name: Fail if the promtool on disk is not the version asked for
+      ansible.builtin.assert:
+        that: ('promtool, version ' ~ k8s_tools_promtool_version ~ ' ') in _promtool_after.stdout
+        fail_msg: >-
+          {{ k8s_tools_bin_dir }}/promtool answers
+          "{{ _promtool_after.stdout_lines | first | default('nothing') }}", not version
+          {{ k8s_tools_promtool_version }}. The archive was verified against
+          sha256sums.txt, so look at what else writes that path.
+        success_msg: "promtool {{ k8s_tools_promtool_version }} is installed in {{ k8s_tools_bin_dir }}."
+      when: not ansible_check_mode
+
+    - name: Report in a dry run what the real run would install
+      ansible.builtin.debug:
+        msg: >-
+          Dry run: {{ k8s_tools_bin_dir }}/promtool answers
+          "{{ (_promtool_installed.stdout_lines | default([]) | first) | default('— not installed', true) }}";
+          the real run installs {{ k8s_tools_promtool_version }} (checksum
+          {{ _promtool_sha }} from sha256sums.txt, fetched just now).
+      when: ansible_check_mode

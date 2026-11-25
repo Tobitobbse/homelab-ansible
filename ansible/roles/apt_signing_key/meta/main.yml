@@ -1,0 +1,4 @@
+# roles/apt_signing_key meta.
+---
+# The role is imported once per vendor within one play; without this Ansible would run it only for the first.
+allow_duplicates: true

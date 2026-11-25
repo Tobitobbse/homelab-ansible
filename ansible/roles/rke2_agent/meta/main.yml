@@ -1,0 +1,4 @@
+# roles/rke2_agent: RKE2 worker nodes joining through a fixed registration address. See the role's README.md.
+# The shared node preparation runs first.
+dependencies:
+  - role: rke2_common

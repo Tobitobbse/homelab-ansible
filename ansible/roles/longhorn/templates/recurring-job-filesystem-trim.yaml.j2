@@ -1,0 +1,17 @@
+# roles/longhorn: Longhorn through helm_release, its settings read back from the cluster after the install. See the role's README.md.
+apiVersion: longhorn.io/v1beta2
+kind: RecurringJob
+metadata:
+  name: filesystem-trim
+  namespace: {{ longhorn_namespace }}
+spec:
+  name: filesystem-trim
+  task: filesystem-trim
+  cron: "{{ longhorn_trim_cron }}"
+  # A trim keeps nothing: it only releases blocks the filesystem no longer uses.
+  retain: 0
+  concurrency: 1
+  # Applies to every volume in the default group.
+  groups:
+    - default
+  labels: {}

@@ -1,0 +1,34 @@
+# roles/common: base setup of an Ubuntu VM: disk growth, a data disk found by its stable id, sshd hardening with guards. See the role's README.md.
+---
+# Opt-in through common_fstrim_daily. A drop-in leaves the vendor unit alone.
+- name: Create the fstrim.timer drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/fstrim.timer.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: common_fstrim_daily | bool
+
+# The empty OnCalendar= clears the vendor schedule first; without it the drop-in would add a second one.
+- name: Run fstrim every day at a quiet hour
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/fstrim.timer.d/20-daily.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Timer]
+      OnCalendar=
+      OnCalendar=*-*-* {{ common_fstrim_time }} UTC
+      RandomizedDelaySec={{ common_fstrim_delay_minutes }}min
+  register: _fstrim_dropin
+  when: common_fstrim_daily | bool
+
+- name: Reload systemd and keep the timer enabled
+  ansible.builtin.systemd_service:
+    name: fstrim.timer
+    enabled: true
+    state: started
+    daemon_reload: "{{ not ansible_check_mode and _fstrim_dropin is changed }}"
+  when: common_fstrim_daily | bool and not ansible_check_mode

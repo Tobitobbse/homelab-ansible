@@ -1,0 +1,76 @@
+# roles/log_volume defaults. Every input of the role, with the reason for its value.
+---
+
+# The disk is found by the serial it was given when it was attached to the VM, never by a device
+# letter: letters move between boots, the serial does not. One disk per host, named after the host.
+log_volume_serial: "logdisk-{{ inventory_hostname_short }}"
+log_volume_device: "/dev/disk/by-id/scsi-SQEMU_QEMU_HARDDISK_{{ log_volume_serial }}"
+
+# Volume group and logical volume names. The role recognises its own volume by them: a group with
+# any other content makes it refuse instead of build.
+log_volume_vg: vg_logs
+log_volume_lv: logs
+log_volume_lv_path: "/dev/{{ log_volume_vg }}/{{ log_volume_lv }}"
+log_volume_mapper_path: "/dev/mapper/{{ log_volume_vg | replace('-', '--') }}-{{ log_volume_lv | replace('-', '--') }}"
+# The filesystem label. Together with the type it is what the read-backs compare.
+log_volume_label: logs
+
+log_volume_path: /var/log
+# Options of the fstab line. noexec/nodev/nosuid: logs need none of them. nofail plus a device
+# timeout keeps a missing disk from blocking the boot; before=local-fs.target mounts it ahead of the
+# services that write logs.
+log_volume_mount_opts: "defaults,nodev,nosuid,noexec,nofail,x-systemd.device-timeout=90s,x-systemd.before=local-fs.target"
+# What the mount must really show after the switch (read from findmnt, not from fstab).
+log_volume_required_opts: [rw, nodev, nosuid, noexec]
+log_volume_fstab: /etc/fstab
+log_volume_fstab_passno: 2
+
+# ext4's reserved blocks for root. Small: a log volume is not a system disk.
+log_volume_fs_reserved_percent: 5
+
+# Share of the raw size the filesystem keeps for its own metadata; used in the capacity arithmetic.
+log_volume_fs_overhead_percent: 6
+
+# journald may use at most this share of the volume (SystemMaxUse), and must leave
+# log_volume_journal_keep_free_percent free (SystemKeepFree). Together they stay below 100 so that
+# other logs and rotation always have room.
+log_volume_journal_max_use_percent: 10
+log_volume_journal_keep_free_percent: 15
+log_volume_journald_dropin: /etc/systemd/journald.conf.d/10-log-volume.conf
+log_volume_logrotate_conf: /etc/logrotate.conf
+# Any single log above this size is rotated whatever its interval says, so one noisy file cannot
+# fill the volume between two rotations.
+log_volume_logrotate_maxsize: 50M
+
+# A fixed margin added to the capacity arithmetic and to the archive's free-space check.
+log_volume_headroom_bytes: 536870912
+
+# Where the role mounts things temporarily. /run is a tmpfs: a crash leaves nothing behind after
+# the next boot.
+log_volume_scratch_dir: /run/log-volume
+# Small records (prepared, archived, purge-started, purged) that later phases check before they act.
+# They live on the root filesystem, outside the volume that is being switched.
+log_volume_state_dir: /var/lib/log-volume
+# Directory on the new volume that receives the archive of the old /var/log.
+log_volume_archive_dir: log-archive
+
+# Where the adopt phase leaves a metric file for node_exporter's textfile collector, if it exists.
+log_volume_textfile_dir: "{{ node_exporter_textfile_dir | default('/var/lib/node_exporter/textfile_collector') }}"
+log_volume_marker_file: "{{ log_volume_textfile_dir }}/log_volume.prom"
+
+# false: prepare and activate change nothing about the running mount. true also arms the switch
+# (a last mirror and the fstab line); the playbook then reboots the host.
+log_volume_reboot: false
+# Set to this host's short name to delete the hidden old directory. Anything else stops.
+log_volume_purge: ""
+# Set to the timestamp name of a half-written archive directory to delete it.
+log_volume_discard_partial: ""
+
+# Where the open-file scan looks. A variable so a test can point it at a fixture.
+log_volume_proc_dir: /proc
+
+log_volume_owner: root
+log_volume_group: root
+
+# Seconds the playbook waits for the host to come back after the switch.
+log_volume_reboot_timeout: 600

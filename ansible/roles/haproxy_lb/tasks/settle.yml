@@ -1,0 +1,119 @@
+# roles/haproxy_lb tasks/settle.yml: wait until the VRRP pair is at rest.
+# Included by a reboot playbook before and after each load balancer's reboot (never by the normal
+# run). It reads both nodes round after round, hands the reads to files/vrrp_settle.py, and stops
+# the play unless the verdict is "settled". It fails closed: every doubt stops the pass, none lets
+# it through. The numbers are in defaults/main.yml.
+# Both paths are pinned to this role's files/ with set_fact, so inventory or group_vars cannot
+# swap in a looser check.
+- name: Pin the probe and the decider
+  ansible.builtin.set_fact:
+    _vrrp_probe_path: "{{ role_path }}/files/vrrp_probe.sh"
+    _vrrp_settle_path: "{{ role_path }}/files/vrrp_settle.py"
+
+- name: Look for the probe and the decider on the control node
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ _vrrp_probe_path }}"
+    - "{{ _vrrp_settle_path }}"
+  delegate_to: localhost
+  become: false
+  register: _vrrp_files
+  check_mode: false
+
+# Checked before anything goes down: a missing file would otherwise surface after the first
+# load balancer is already rebooting.
+- name: Stop before anything goes down if the probe or the decider is missing
+  ansible.builtin.assert:
+    that:
+      - _vrrp_files.results | map(attribute='stat.exists') | select | list | length == 2
+    quiet: true
+    fail_msg: >-
+      The VRRP wait cannot run: {{ _vrrp_files.results | rejectattr('stat.exists') | map(attribute='item') | join(', ') }}
+      is missing on the control node, so no load balancer is touched.
+      The role was installed incompletely, or the role files on the control node are out of date.
+
+# A read timeout of 0 means no timeout at all, and fewer than two reads cannot be "consecutive".
+- name: Stop before anything goes down if the wait's own numbers are unusable
+  ansible.builtin.assert:
+    that:
+      - haproxy_vrrp_settle_phase in ['before', 'after']
+      - haproxy_vrrp_settle_read_timeout | int >= 1
+      - haproxy_vrrp_settle_reads | int >= 2
+      - haproxy_vrrp_settle_interval | int >= 1
+      - haproxy_vrrp_settle_timeout | int >= (haproxy_vrrp_settle_reads | int) * (haproxy_vrrp_settle_interval | int)
+    quiet: true
+    fail_msg: >-
+      The VRRP wait's settings are unusable (phase {{ haproxy_vrrp_settle_phase }},
+      reads {{ haproxy_vrrp_settle_reads }}, interval {{ haproxy_vrrp_settle_interval }} s,
+      timeout {{ haproxy_vrrp_settle_timeout }} s, read timeout {{ haproxy_vrrp_settle_read_timeout }} s):
+      the phase must be before or after, the read timeout at least 1 (0 means no timeout), the reads at
+      least 2, and the timeout at least reads x interval. Nothing is rebooted.
+
+- name: Say what is being waited for
+  ansible.builtin.set_fact:
+    _vrrp_when_text: "{{ haproxy_vrrp_settle_phase }} {{ inventory_hostname }}'s reboot"
+
+# The expected holder is computed from the configured priorities, not from what the nodes
+# claim, so a node with a wrong file on disk shows up as a disagreement.
+- name: Describe the pair from the inventory
+  ansible.builtin.set_fact:
+    _vrrp_pair: []
+
+- name: Add each load balancer with its priority and address
+  ansible.builtin.set_fact:
+    _vrrp_pair: >-
+      {{ _vrrp_pair + [{'name': item,
+                        'priority': haproxy_vrrp_priorities[item] | int,
+                        'node_ip': hostvars[item].node_ip}] }}
+  loop: "{{ groups['load_balancers'] }}"
+  loop_control:
+    label: "{{ item }}"
+
+# The clock is read once, on the control node; the decider compares it with the current time.
+- name: Note when the wait began
+  ansible.builtin.command:
+    argv: [date, "+%s"]
+  delegate_to: localhost
+  become: false
+  register: _vrrp_t0
+  check_mode: false
+  changed_when: false
+
+- name: Start with no reads and no verdict
+  ansible.builtin.set_fact:
+    _vrrp_rounds: []
+    _vrrp_done: false
+    _vrrp_result: {}
+    _vrrp_t0_epoch: "{{ _vrrp_t0.stdout | trim | int }}"
+
+# The loop is recursive (settle_round.yml includes itself), capped by time and by a round count.
+- name: Read the pair, round after round, until VRRP has settled or the time is up
+  ansible.builtin.include_tasks: settle_round.yml
+
+- name: Report what the wait found
+  ansible.builtin.debug:
+    msg: >-
+      VRRP {{ _vrrp_when_text }}:
+      {{ 'SETTLED' if (_vrrp_result.settled | default(false) | bool) else 'NOT settled' }}
+      — {{ _vrrp_result.reason | default('no verdict was produced') }}
+      ({{ _vrrp_result.reads | default(0) }} reads in {{ _vrrp_result.elapsed_s | default('?') }} s,
+      history: {{ _vrrp_result.history | default([]) | join(', ') }};
+      VIP {{ k8s_vip }}, expected holder {{ _vrrp_result.expected | default('?') }})
+
+# In --check there are no real reboots, so the wait only reports.
+- name: Stop before the next load balancer goes down unless VRRP has settled
+  ansible.builtin.assert:
+    that:
+      - _vrrp_result.settled | default(false) | bool
+    quiet: true
+    fail_msg: >-
+      {% if haproxy_vrrp_settle_phase == 'before' %}VRRP is not settled BEFORE {{ inventory_hostname }} would go down,
+      so {{ inventory_hostname }} is NOT rebooted — and neither is anything after it.{% else %}VRRP did not settle
+      after {{ inventory_hostname }}'s reboot, so the pass stops here — the next load balancer is NOT rebooted.{% endif %}
+      Cause: {{ _vrrp_result.reason | default('no verdict was produced') }}.
+      Read what the pair looks like now: ip -br addr on each load balancer (the VIP {{ k8s_vip }} on the one
+      with the higher priority), systemctl status keepalived haproxy, journalctl -u keepalived --since
+      -10min. Reads taken: {{ _vrrp_result.reads | default(0) }}, history:
+      {{ _vrrp_result.history | default([]) | join(', ') }}.
+  when: not ansible_check_mode

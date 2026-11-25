@@ -1,0 +1,51 @@
+# roles/node_exporter: node_exporter with textfile collectors for installed packages and failed units. See the role's README.md.
+
+# The release to install. It must have a checksum below: the archive is only accepted when its sha256 matches.
+node_exporter_version: ""
+
+# Copy the linux-amd64 line of the release's sha256sums.txt from the official release page, in the same commit as a version change.
+node_exporter_sha256sums: {}
+
+# Empty listens on all interfaces; set an address to bind the exporter to one interface.
+node_exporter_listen_address: ""
+
+node_exporter_port: 9100
+
+# Collectors that are off by default and wanted here. textfile is what the collectors of this role report through.
+node_exporter_collectors_enable:
+  - systemd
+  - processes
+  - textfile
+
+# The systemd collector exports state only for units that match this list; every other unit would be noise.
+# A unit that is absent on a host simply produces no series.
+node_exporter_systemd_units:
+  - rke2-server
+  - rke2-agent
+  - haproxy
+  - keepalived
+  - sshd
+  - ssh
+  - containerd
+  - iscsid
+
+# A restart counter per unit: a service that restarts in a loop is otherwise invisible while it keeps coming back.
+node_exporter_systemd_restarts_metrics: true
+
+# Collectors that are on by default to switch off, e.g. [arp, infiniband] where they only add series.
+node_exporter_collectors_disable: []
+
+node_exporter_collectors_disable_extra: []
+
+# A collector that lists the NAMES of failed units (the systemd collector only counts them).
+node_exporter_failed_units_enabled: true
+node_exporter_failed_units_script: /usr/local/sbin/node-exporter-failed-units
+node_exporter_failed_units_metrics_file: "{{ node_exporter_textfile_dir }}/failed_units.prom"
+node_exporter_failed_units_interval: 5min
+
+# A collector that lists installed source packages and their versions, so a vulnerability check can be done from metrics.
+node_exporter_dpkg_enabled: true
+node_exporter_dpkg_script: /usr/local/sbin/node-exporter-dpkg
+node_exporter_dpkg_metrics_file: "{{ node_exporter_textfile_dir }}/dpkg.prom"
+# Packages change rarely; a slow interval is enough.
+node_exporter_dpkg_interval: 12h

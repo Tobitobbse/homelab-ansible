@@ -1,0 +1,62 @@
+# roles/local_path_storage: the local-path provisioner for a single-node cluster, on its own data disk. See the role's README.md.
+# The probe's own namespace, a minimal claim and a pod that writes the run's token into it.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ local_path_storage_probe_namespace }}
+  labels:
+    app.kubernetes.io/managed-by: ansible
+    app.kubernetes.io/part-of: local-path-probe
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: local-path-probe
+  namespace: {{ local_path_storage_probe_namespace }}
+spec:
+  storageClassName: {{ local_path_storage_class }}
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 4Mi
+
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: local-path-probe
+  namespace: {{ local_path_storage_probe_namespace }}
+spec:
+  restartPolicy: Never
+  securityContext:
+    # Runs as an unprivileged user: it proves the provisioner makes the directory writable for
+    # a workload that is not root.
+    runAsNonRoot: true
+    runAsUser: 65534
+    runAsGroup: 65534
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: write
+      image: {{ local_path_storage_helper_image }}
+      imagePullPolicy: IfNotPresent
+      command: ["sh", "-c", "printf '%s' \"$TOKEN\" > /data/probe.txt && sync"]
+      env:
+        - name: TOKEN
+          value: "{{ _lps_token }}"
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: [ALL]
+      resources:
+        requests: { cpu: 5m, memory: 16Mi }
+        limits: { memory: 48Mi }
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: local-path-probe

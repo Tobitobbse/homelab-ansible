@@ -1,0 +1,106 @@
+# roles/users: accounts from one list; authorized_keys set to exactly the committed key registry. See the role's README.md.
+
+# A hash that came out of a tool with an empty input (for example <NULL>) would become the account's password string.
+# The pattern accepts SHA-256, SHA-512 and yescrypt hashes, or the lock marker "!".
+- name: Refuse a password_hash that is not a crypt hash
+  ansible.builtin.assert:
+    that: >-
+      item.password_hash is not defined
+      or item.password_hash == '!'
+      or (item.password_hash | regex_search('^[$](5|6|y)[$]([^$]+[$]){1,2}[./A-Za-z0-9]{20,}$')) is not none
+    fail_msg: >-
+      {{ item.name }} on {{ inventory_hostname }}: password_hash is neither "!" nor
+      a crypt hash. Most likely `openssl passwd -6` got an empty password and
+      printed <NULL>. Set it again in your vault file (see the README),
+      then run again.
+    quiet: true
+  loop: "{{ managed_users }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# update_password: always makes the configured hash authoritative (a changed password in the vault takes effect on the next run).
+# append: true adds the listed groups without removing others.
+- name: Create the accounts
+  ansible.builtin.user:
+    name: "{{ item.name }}"
+    shell: /bin/bash
+    comment: "{{ item.comment | default(omit) }}"
+    password: "{{ item.password_hash | default('!') }}"
+    update_password: always
+    groups: "{{ item.groups | default([]) }}"
+    append: true
+    state: present
+  loop: "{{ managed_users }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# A drop-in per account, validated with visudo before it is installed: a syntax error in a sudoers file would lock everyone out of sudo.
+- name: Grant passwordless sudo where configured
+  ansible.builtin.copy:
+    dest: "/etc/sudoers.d/{{ item.name }}"
+    content: "{{ item.name }} ALL=(ALL) NOPASSWD:ALL\n"
+    owner: root
+    group: root
+    mode: "0440"
+    validate: "visudo -cf %s"
+  loop: "{{ managed_users | selectattr('sudo_nopasswd', 'defined') | selectattr('sudo_nopasswd') | list }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# The role converges both ways: an account whose flag was removed loses the drop-in.
+- name: Remove passwordless sudo where it is not configured
+  ansible.builtin.file:
+    path: "/etc/sudoers.d/{{ item.name }}"
+    state: absent
+  loop: "{{ managed_users | rejectattr('sudo_nopasswd', 'defined') | list
+            + managed_users | selectattr('sudo_nopasswd', 'defined') | rejectattr('sudo_nopasswd') | list }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# fileglob runs on the control node, where the registry lives. The file name carries the account and the host, so a key can only match its own destination.
+- name: Collect the registry keys for each account on this host
+  ansible.builtin.set_fact:
+    _user_keys: >-
+      {{ _user_keys | default({}) | combine({
+           item.name: query('fileglob', authorized_keys_registry ~ '/*--' ~ item.name
+                                        ~ '@' ~ inventory_hostname_short ~ '_ed25519.pub')
+         }) }}
+  loop: "{{ managed_users }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# The next task replaces authorized_keys with EXACTLY the registry, so an account without a registry key would be left with nothing. Stop first.
+- name: Refuse to lock an account out
+  ansible.builtin.assert:
+    that: _user_keys[item.name] | length > 0
+    fail_msg: >-
+      No public key for {{ item.name }}@{{ inventory_hostname_short }} in
+      {{ authorized_keys_registry }}. Run playbooks/ssh-keys.yml first (and
+      commit the result), or drop your own key in — see the README there.
+      Refusing to replace authorized_keys with nothing.
+    quiet: true
+  loop: "{{ managed_users }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+# exclusive: true removes any key that is not in the registry. The registry in the repository is the only source of truth.
+- name: Set each account's authorized_keys to exactly the registry
+  ansible.posix.authorized_key:
+    user: "{{ item.name }}"
+    key: |-
+      {% for f in _user_keys[item.name] %}{{ lookup('file', f) }}
+      {% endfor %}
+    state: present
+    exclusive: true
+  loop: "{{ managed_users }}"
+  loop_control:
+    label: "{{ item.name }} <- {{ _user_keys[item.name] | map('basename') | list }}"
+
+# A per-user ~/.bash_aliases would shadow the system-wide aliases and drift from them.
+- name: Remove the per-user alias file the system-wide one replaced
+  ansible.builtin.file:
+    path: "/home/{{ item.name }}/.bash_aliases"
+    state: absent
+  loop: "{{ managed_users }}"
+  loop_control:
+    label: "{{ item.name }}"

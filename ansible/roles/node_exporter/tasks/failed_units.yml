@@ -1,0 +1,89 @@
+# roles/node_exporter: node_exporter with textfile collectors for installed packages and failed units. See the role's README.md.
+---
+
+- name: Install the failed-units collector
+  ansible.builtin.copy:
+    src: node-exporter-failed-units.py
+    dest: "{{ node_exporter_failed_units_script }}"
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Restart node-exporter-failed-units timer
+
+# The unit is a oneshot with a read-only filesystem except the textfile directory.
+- name: Install the failed-units service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/node-exporter-failed-units.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Write the names of failed systemd units for node_exporter's textfile collector
+
+      [Service]
+      Type=oneshot
+      ExecStart={{ node_exporter_failed_units_script }}
+      Environment="FAILED_UNITS_OUTPUT={{ node_exporter_failed_units_metrics_file }}"
+      User=root
+      ProtectSystem=strict
+      ReadWritePaths={{ node_exporter_failed_units_metrics_file | dirname }}
+      ProtectHome=true
+      PrivateTmp=true
+      NoNewPrivileges=true
+      TimeoutStartSec=90
+  notify: Restart node-exporter-failed-units timer
+
+# A short interval with a little randomization, so a fleet does not run it in the same second.
+- name: Install the failed-units timer
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/node-exporter-failed-units.timer
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Write the names of failed systemd units every {{ node_exporter_failed_units_interval }}
+
+      [Timer]
+      OnBootSec=2min
+      OnUnitActiveSec={{ node_exporter_failed_units_interval }}
+      RandomizedDelaySec=20s
+
+      [Install]
+      WantedBy=timers.target
+  notify: Restart node-exporter-failed-units timer
+
+- name: Enable and start the failed-units timer
+  ansible.builtin.systemd_service:
+    name: node-exporter-failed-units.timer
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: not ansible_check_mode
+
+- name: Apply a pending change before proving anything about it
+  ansible.builtin.meta: flush_handlers
+
+- name: Run the collector once, now
+  ansible.builtin.systemd_service:
+    name: node-exporter-failed-units.service
+    state: started
+  when: not ansible_check_mode
+
+# The collector reports its own success as a metric (1 or 0), and the role refuses a collector that cannot read systemctl.
+- name: Read back that the collector could read systemctl
+  ansible.builtin.slurp:
+    src: "{{ node_exporter_failed_units_metrics_file }}"
+  register: _failed_units_prom
+  when: not ansible_check_mode
+
+# A collector that fails silently looks the same as a host without failed units.
+- name: Refuse to leave behind a collector that is blind
+  ansible.builtin.assert:
+    that: "'node_systemd_failed_units_collector_success 1' in (_failed_units_prom.content | b64decode)"
+    quiet: true
+    fail_msg: >-
+      {{ node_exporter_failed_units_metrics_file }} on {{ inventory_hostname }} does not say
+      success 1: look at `systemctl status node-exporter-failed-units.service`.
+  when: not ansible_check_mode

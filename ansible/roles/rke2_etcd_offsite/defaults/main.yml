@@ -1,0 +1,21 @@
+# roles/rke2_etcd_offsite: a copy of the RKE2 etcd snapshots off the cluster. See the role's README.md.
+
+# Example address of the NFS server; set it to your own. The export must be writable by root from the control-plane nodes.
+rke2_etcd_offsite_nfs_server: "192.0.2.10"
+rke2_etcd_offsite_nfs_path: "/srv/nfs/etcd-backups"
+rke2_etcd_offsite_mount: "/mnt/etcd-backup"
+
+# Bundles kept per host.
+rke2_etcd_offsite_keep: 14
+# Retention refuses to delete anything if the new bundle is more than this percent smaller than the last good one.
+rke2_etcd_offsite_shrink_pct: 30
+# Seconds. A newer-than-this snapshot is required, otherwise the run fails: copying a stale snapshot would hide that snapshotting stopped.
+rke2_etcd_offsite_max_snapshot_age: 54000
+
+# Hours of the timer (systemd calendar syntax, UTC): one run per snapshot interval of
+# rke2_etcd_snapshot_schedule, an hour behind it. Change both together.
+rke2_etcd_offsite_hours: "01/12"
+# Minute of the hour, staggered by position in the server group so the nodes do not write at once.
+rke2_etcd_offsite_minute: "{{ (15 * groups['rke2_servers'].index(inventory_hostname)) % 60 }}"
+
+rke2_etcd_offsite_metrics_file: "{{ node_exporter_textfile_dir }}/rke2-etcd-offsite.prom"

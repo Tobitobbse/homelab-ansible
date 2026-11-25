@@ -1,0 +1,155 @@
+# roles/rke2_server: RKE2 control-plane nodes: the first one bootstraps, further ones join one at a time. See the role's README.md.
+
+# The first host of the server group initialises the cluster; every other one joins it. Run the role with `serial: 1` so
+# only one member changes at a time and etcd keeps its quorum.
+- name: Determine whether this host bootstraps the cluster
+  ansible.builtin.set_fact:
+    rke2_is_first_server: "{{ inventory_hostname == groups[rke2_server_group][0] }}"
+
+- name: Create the RKE2 configuration directory
+  ansible.builtin.file:
+    path: "{{ rke2_config_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# Mode 0600 and no diff: the file carries the cluster join token.
+- name: Write the RKE2 server configuration
+  ansible.builtin.template:
+    src: config.yaml.j2
+    dest: "{{ rke2_config_dir }}/config.yaml"
+    owner: root
+    group: root
+    mode: "0600"
+  diff: false
+  notify: Restart rke2-server
+
+# `creates` makes the installer run once; upgrades are a deliberate change of rke2_version, not a side effect.
+- name: Install RKE2 (server)
+  ansible.builtin.command: "{{ rke2_installer_path }}"
+  environment:
+    INSTALL_RKE2_TYPE: "server"
+    INSTALL_RKE2_CHANNEL: "{{ rke2_channel }}"
+    INSTALL_RKE2_VERSION: "{{ rke2_version }}"
+    INSTALL_RKE2_ARTIFACT_URL: "{{ artifact_rke2_artifact_url }}"
+  args:
+    creates: /usr/local/bin/rke2
+
+- name: Ask whether the RKE2 binary is on the host
+  ansible.builtin.stat:
+    path: /usr/local/bin/rke2
+  register: _rke2_binary
+  check_mode: false
+
+# Stop at the cause. Without this a missing binary shows up later as an unrelated "service not found".
+- name: Refuse to continue without the RKE2 binary
+  ansible.builtin.fail:
+    msg: >-
+      /usr/local/bin/rke2 is missing on {{ inventory_hostname }} after the
+      installer ran. Do not treat this as "the service is not up yet" — the
+      install step above failed or was skipped. Read its output.
+  when:
+    - not ansible_check_mode
+    - not _rke2_binary.stat.exists
+
+- name: Ensure the rke2-server service is enabled and running
+  ansible.builtin.service:
+    name: rke2-server
+    enabled: true
+    state: started
+  when: _rke2_binary.stat.exists
+
+- name: Report in the dry run that the unit cannot exist yet
+  ansible.builtin.debug:
+    msg: >-
+      Check mode — /usr/local/bin/rke2 is not on {{ inventory_hostname }} yet,
+      so rke2-server cannot exist either. A real run installs it first and
+      then starts it. Everything below this point is unmeasurable in a dry
+      run for the same reason.
+  when:
+    - ansible_check_mode
+    - not _rke2_binary.stat.exists
+
+# Flush handlers here so the readiness checks below see the configuration this run wrote.
+- name: Apply any pending configuration change before continuing
+  ansible.builtin.meta: flush_handlers
+
+# /readyz covers the API server's own dependencies, including etcd; the next member is not touched before this passes.
+- name: Wait for the Kubernetes API to report ready
+  ansible.builtin.command: "{{ rke2_bin_dir }}/kubectl get --raw=/readyz"
+  environment:
+    KUBECONFIG: "{{ rke2_kubeconfig }}"
+  register: _rke2_readyz
+  until: _rke2_readyz.rc == 0
+  retries: 60
+  delay: 10
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Wait for this node to reach status Ready
+  ansible.builtin.command: >
+    {{ rke2_bin_dir }}/kubectl wait --for=condition=Ready
+    node/{{ ansible_facts.hostname }} --timeout=300s
+  environment:
+    KUBECONFIG: "{{ rke2_kubeconfig }}"
+  changed_when: false
+  when: not ansible_check_mode
+
+# Only the first server exports a kubeconfig; the API address in it is rewritten from loopback to the cluster's
+# configured address and the context gets a readable name.
+- name: Read the admin kubeconfig from the first server
+  ansible.builtin.slurp:
+    src: "{{ rke2_kubeconfig }}"
+  register: _rke2_kubeconfig
+  when: rke2_is_first_server
+
+- name: Create ~/.kube on the control node
+  ansible.builtin.file:
+    path: "{{ rke2_kubeconfig_local_path | dirname }}"
+    state: directory
+    mode: "0700"
+  delegate_to: localhost
+  become: false
+  when: rke2_is_first_server
+
+- name: Write the kubeconfig to the control node
+  ansible.builtin.copy:
+    content: >-
+      {{ _rke2_kubeconfig.content | b64decode
+         | replace('https://127.0.0.1:6443',
+                   'https://' ~ rke2_api_host ~ ':' ~ rke2_api_port)
+         | regex_replace('(?m)^(- context:\n    cluster: default\n    user: default\n  name: )default\n(current-context: )default$',
+                         '\g<1>' ~ rke2_kubeconfig_context ~ '\n\g<2>' ~ rke2_kubeconfig_context) }}
+    dest: "{{ rke2_kubeconfig_local_path }}"
+    mode: "0600"
+  diff: false
+  delegate_to: localhost
+  become: false
+  when: rke2_is_first_server
+
+- name: Look up the current context name
+  ansible.builtin.command: >
+    {{ kubectl_bin | expanduser }}
+    --kubeconfig {{ rke2_kubeconfig_local_path | expanduser }} config current-context
+  register: _rke2_ctx
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  delegate_to: localhost
+  become: false
+  when: rke2_is_first_server
+
+# The rename is a command, so it always reports changed; the guards keep it from running when the name is already right.
+- name: Rename the kubeconfig context to something meaningful
+  ansible.builtin.command: >
+    {{ kubectl_bin | expanduser }}
+    --kubeconfig {{ rke2_kubeconfig_local_path | expanduser }}
+    config rename-context {{ _rke2_ctx.stdout | trim }} {{ rke2_kubeconfig_context }}
+  delegate_to: localhost
+  become: false
+  changed_when: true
+  when:
+    - rke2_is_first_server
+    - _rke2_ctx.rc == 0
+    - (_rke2_ctx.stdout | trim) != rke2_kubeconfig_context

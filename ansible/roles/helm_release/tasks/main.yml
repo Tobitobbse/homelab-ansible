@@ -1,0 +1,152 @@
+# roles/helm_release: an idempotent helm upgrade --install that compares the deployed chart, version and values before it changes anything. See the role's README.md.
+
+# The version is mandatory: an unpinned chart makes a deployment depend on whatever was published last.
+- name: Validate that the caller supplied the required variables
+  ansible.builtin.assert:
+    that:
+      - helm_release_name | length > 0
+      - helm_release_chart | length > 0
+      - helm_release_repo | length > 0
+      - helm_release_version | length > 0
+      - (not (artifact_proxy_enabled | bool)) or (helm_release_repo in artifact_helm_mirrors)
+    fail_msg: >-
+      helm_release requires name, chart, repo and version. The version in
+      particular is never optional — an unpinned chart makes the cluster
+      depend on whatever a stranger published this morning. With the artifact
+      proxy on, the repo URL must also appear in artifact_helm_mirrors
+      (inventory/<yours>/group_vars/all/vars.yml) — add the upstream there and a matching remote in
+      your proxy.
+
+# Read-only, so it also runs in check mode.
+- name: Query the current state of the release
+  ansible.builtin.command: >
+    {{ helm_bin | expanduser }} list --namespace {{ helm_release_namespace }}
+    --filter '^{{ helm_release_name }}$' --output json
+  environment:
+    KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+  register: _helm_list
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+# Compared as `<chart>-<version>`, the form `helm list` reports.
+- name: Work out what is deployed and what we want
+  ansible.builtin.set_fact:
+    _helm_current: "{{ _found }}"
+    _helm_wanted: "{{ helm_release_chart }}-{{ helm_release_version }}"
+  vars:
+    _found: "{{ (_helm_list.stdout | default('[]') | from_json) | selectattr('name', 'equalto', helm_release_name) | list }}"
+
+# Only for an existing release: the live user-supplied values are compared with the values file.
+- name: Read the values the release is running
+  ansible.builtin.command:
+    argv:
+      - "{{ helm_bin | expanduser }}"
+      - get
+      - values
+      - "{{ helm_release_name }}"
+      - "--namespace={{ helm_release_namespace }}"
+      - "--output=json"
+  environment:
+    KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+  register: _helm_live_values
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  when: _helm_current | length > 0
+
+# An action is needed when the release is missing, at another chart version, not in state deployed, or when its values differ.
+# In check mode a caller that rendered the values file passes `helm_release_values_rendered_changed`.
+- name: Decide whether anything needs to happen
+  ansible.builtin.set_fact:
+    _helm_needs_action: "{{ _missing or _wrong_version or _not_deployed or _values_changed }}"
+    _helm_reason: >-
+      {{ 'not installed' if _missing
+         else 'chart version' if _wrong_version
+         else 'release not in state deployed' if _not_deployed
+         else 'values changed' if _values_changed
+         else 'nothing' }}
+  vars:
+    _missing: "{{ _helm_current | length == 0 }}"
+    _wrong_version: "{{ _helm_current | length > 0 and _helm_current[0].chart != _helm_wanted }}"
+    _not_deployed: "{{ _helm_current | length > 0 and _helm_current[0].status != 'deployed' }}"
+    _values_changed: >-
+      {{ _helm_current | length > 0
+         and (helm_release_values_file | default('') | length > 0)
+         and ((ansible_check_mode and helm_release_values_rendered_changed | bool)
+              or ((_helm_live_values.stdout | default('null') | from_json)
+                  != (lookup('file', helm_release_values_file) | from_yaml))) }}
+
+- name: Report what was found
+  ansible.builtin.debug:
+    msg: >-
+      {% if _helm_current | length == 0 -%}
+        {{ helm_release_name }}: not installed → installing {{ _helm_wanted }}
+      {%- elif _helm_needs_action | bool -%}
+        {{ helm_release_name }}: {{ _helm_current[0].chart }} ({{ _helm_current[0].status }}) → {{ _helm_wanted }} — reason: {{ _helm_reason }}
+      {%- else -%}
+        {{ helm_release_name }}: already at {{ _helm_wanted }}, nothing to do
+      {%- endif %}
+
+# The password goes in through stdin and the task has `no_log`, so it appears in no argument list, log or diff.
+- name: Log helm in to the proxy's chart repository
+  ansible.builtin.command:
+    argv:
+      - "{{ helm_bin | expanduser }}"
+      - repo
+      - add
+      - "proxy-{{ artifact_helm_mirrors[helm_release_repo] }}"
+      - "{{ artifact_proxy_url }}/api/helm/{{ artifact_helm_mirrors[helm_release_repo] }}"
+      - "--username={{ proxy_reader_charts }}"
+      - "--password-stdin"
+      - "--force-update"
+    stdin: "{{ artifact_proxy_readers[proxy_reader_charts] }}"
+  no_log: true
+  changed_when: false
+  when:
+    - artifact_proxy_enabled | bool
+    - artifact_proxy_reader_enabled | bool
+    - _helm_needs_action | bool
+
+# Built as a list, never as a shell string, so values with spaces or quotes cannot change the command.
+- name: Build the helm command line
+  ansible.builtin.set_fact:
+    _helm_argv: "{{ _base + _repo + _tail + _create_ns + _atomic + _values + _sets }}"
+  vars:
+    _helm_login: "{{ (artifact_proxy_enabled | bool) and (artifact_proxy_reader_enabled | bool) }}"
+    _base:
+      - "{{ helm_bin | expanduser }}"
+      - upgrade
+      - "--install"
+      - "{{ helm_release_name }}"
+      - "{{ ('proxy-' ~ artifact_helm_mirrors[helm_release_repo] ~ '/' ~ helm_release_chart) if _helm_login | bool else helm_release_chart }}"
+    _repo: >-
+      {{ [] if _helm_login | bool else
+         ['--repo', ((artifact_proxy_url ~ '/api/helm/' ~ artifact_helm_mirrors[helm_release_repo])
+                     if artifact_proxy_enabled | bool else helm_release_repo)] }}
+    _tail:
+      - "--version"
+      - "{{ helm_release_version }}"
+      - "--namespace"
+      - "{{ helm_release_namespace }}"
+      - "--timeout"
+      - "{{ helm_release_timeout }}"
+    _create_ns: "{{ ['--create-namespace'] if helm_release_create_namespace else [] }}"
+    _atomic: "{{ ['--atomic'] if helm_release_wait else [] }}"
+    _values: "{{ ['--values', helm_release_values_file] if helm_release_values_file | length > 0 else [] }}"
+    _sets: "{{ helm_release_set | map('regex_replace', '^', '--set=') | list }}"
+
+- name: Show the exact command (so you can reproduce it by hand)
+  ansible.builtin.debug:
+    msg: "{{ _helm_argv | join(' ') }}"
+  when: _helm_needs_action | bool
+
+# `--atomic` rolls a failed upgrade back when waiting is on.
+- name: Install or upgrade the release
+  ansible.builtin.command:
+    argv: "{{ _helm_argv }}"
+  environment:
+    KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+  when: _helm_needs_action | bool
+  register: _helm_apply
+  changed_when: _helm_apply.rc == 0

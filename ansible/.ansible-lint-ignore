@@ -1,0 +1,22 @@
+# Findings accepted on purpose, one file and one rule per line. Each block says why.
+
+# Partitioning and formatting run only behind a `when:` on a checked state (no partition table, no
+# filesystem on a disk found by its stable id), so every run that reaches them changes something;
+# the LVM resize is bounded the same way.
+roles/common/tasks/data_disk.yml no-changed-when
+roles/common/tasks/disk_grow.yml no-changed-when
+# `command -v mkfs.xfs` is a shell builtin; there is no binary to call without a shell.
+roles/common/tasks/data_disk.yml command-instead-of-shell
+# Task names that start with a program's own name keep its spelling (sshd, xfsprogs, apt, netrc).
+roles/common/tasks/main.yml name[casing]
+# The reload must happen inside this run, before the read-back below it measures the new sources;
+# a handler would run after the measurement.
+roles/ntp_client/tasks/main.yml no-handler
+# LVM and mount commands of a staged procedure: each runs only in the stage that needs it, and the
+# role reads the result back itself; a run that reaches one changes something.
+roles/log_volume/tasks/copy.yml no-changed-when
+roles/log_volume/tasks/hidden_open.yml no-changed-when
+roles/log_volume/tasks/prepare.yml no-changed-when
+# No mode on purpose: the directory on the control node keeps the mode the Helm roles gave it when
+# they created it for their rendered values.
+roles/vm_certificate/tasks/main.yml risky-file-permissions

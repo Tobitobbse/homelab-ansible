@@ -1,0 +1,287 @@
+# roles/common: decide whether the data disk may be formatted. Several independent sources must agree that it is empty.
+---
+
+# Nothing is read or written for an unsupported type.
+- name: Refuse a file system this role does not format
+  ansible.builtin.assert:
+    that: common_data_disk_fstype in ['ext4', 'xfs']
+    quiet: true
+    fail_msg: >-
+      {{ inventory_hostname }}: common_data_disk_fstype is "{{ common_data_disk_fstype }}"; the role formats ext4 or xfs.
+      Nothing was read or written.
+
+- name: Check if the data disk device exists
+  ansible.builtin.stat:
+    path: "{{ common_data_disk_device }}"
+  register: _data_disk
+
+# The by-id path is a symlink. Resolved once, so every tool addresses the same node.
+- name: Resolve the device name to the node every step below acts on
+  ansible.builtin.set_fact:
+    _data_disk_node: "{{ _data_disk.stat.lnk_source | default(common_data_disk_device, true) }}"
+
+# Ansible reports a missing program as rc 2, and blkid uses rc 2 for "found nothing". Running --version first separates the two.
+- name: Ask blkid for its version, so its exit code below is known to be blkid's
+  ansible.builtin.command:
+    argv: [blkid, --version]
+  register: _data_disk_blkid_version
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  when: _data_disk.stat.exists
+
+# -p reads the device itself instead of the cache, which can be stale.
+- name: Probe the data disk for signatures (low-level, bypassing the blkid cache)
+  ansible.builtin.command:
+    argv: [blkid, -p, -o, export, "{{ _data_disk_node }}"]
+  register: _data_disk_blkid
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  when: _data_disk.stat.exists
+
+# Maps exit code and output to one of absent, signature, nothing and error. Only rc 2 with no output at all, from a blkid that is known to run, counts as nothing.
+- name: Read what blkid's answer means
+  ansible.builtin.set_fact:
+    _data_disk_blkid_says: >-
+      {%- set b = _data_disk_blkid -%}
+      {%- set v = _data_disk_blkid_version -%}
+      {%- if not _data_disk.stat.exists -%}absent
+      {%- elif b.rc | default(-1) == 0 and (b.stdout | default('') | trim | length) > 0 -%}signature
+      {%- elif b.rc | default(-1) == 2 and b.stdout | default('x') == '' and b.stderr | default('x') == ''
+             and v.rc | default(-1) == 0 and 'util-linux' in v.stdout | default('') -%}nothing
+      {%- else -%}error
+      {%- endif -%}
+    _data_disk_blkid_cause: >-
+      {%- set b = _data_disk_blkid -%}
+      {%- set v = _data_disk_blkid_version -%}
+      {%- set m = b.msg | default('') -%}
+      {%- set err = (b.stderr | default('') ~ ' ' ~ (m if m != 'non-zero return code' else '')) | trim | truncate(200) -%}
+      {%- if not _data_disk.stat.exists -%}no such device
+      {%- elif b.rc | default(-1) == 0 -%}blkid exit 0 {{ 'with a signature: ' ~ (b.stdout_lines | default([]) | reject('match', '^DEVNAME=') | join(' ')) if (b.stdout | default('') | trim | length) > 0 else 'but printed nothing, which contradicts itself' }}
+      {%- elif v.rc | default(-1) != 0 or 'util-linux' not in v.stdout | default('') -%}blkid did not run
+      (blkid --version: rc {{ v.rc | default('none') }}, {{ (v.stderr | default('') ~ ' ' ~ v.msg | default('')) | trim | truncate(160) }}) —
+      Ansible reports a missing program as rc 2, the same code blkid uses for "nothing found"
+      {%- elif b.rc | default(-1) == 2 and b.stderr | default('') != '' -%}blkid exit 2 with an error: {{ err }} — it could not open or read the device, which is not "empty"
+      {%- elif b.rc | default(-1) == 2 and b.stdout | default('') != '' -%}blkid exit 2 but printed {{ b.stdout | truncate(120) }}
+      {%- elif b.rc | default(-1) == 2 -%}blkid exit 2 (found nothing, or hit a read error it does not report)
+      {%- elif b.rc | default(-1) == 8 -%}blkid exit 8: ambivalent result, more than one signature on the device{{ ' (' ~ err ~ ')' if err else '' }}
+      {%- elif b.rc | default(-1) == 4 -%}blkid exit 4: usage error, cache or allocation failure{{ ' (' ~ err ~ ')' if err else '' }}
+      {%- elif b.rc | default(-1) == 1 -%}blkid exit 1: it rejected its arguments{{ ' (' ~ err ~ ')' if err else '' }}
+      {%- else -%}blkid exit {{ b.rc | default('none') }}, a code util-linux does not define{{ ' (' ~ err ~ ')' if err else '' }}
+      {%- endif -%}
+
+# A second opinion from a different tool.
+- name: Read what the kernel and udev know about the data disk
+  ansible.builtin.command:
+    argv:
+      - lsblk
+      - --json
+      - --bytes
+      - --output
+      - NAME,TYPE,SIZE,FSTYPE,PTTYPE,MOUNTPOINTS,TRAN,VENDOR,MODEL,SERIAL
+      - "{{ _data_disk_node }}"
+  register: _data_disk_lsblk
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  when: _data_disk_blkid_says in ['nothing', 'signature']
+
+# The by-id name could point at the wrong disk after a change. The serial must match what the inventory says.
+- name: Read whether the kernel agrees that this is the host's data disk (by serial)
+  ansible.builtin.set_fact:
+    _data_disk_identity_problems: >-
+      {%- set l = _data_disk_lsblk -%}
+      {%- set msg = '' -%}
+      {%- if _data_disk_blkid_says not in ['nothing', 'signature'] -%}
+        {%- set msg = 'not read' -%}
+      {%- elif l.rc | default(-1) != 0 or not (l.stdout | default('') | trim) is match('[{]') -%}
+        {%- set msg = 'lsblk did not answer: rc ' ~ l.rc | default('none') ~ ', ' ~ ((l.stderr | default('') ~ ' ' ~ l.msg | default('')) | trim | truncate(160)) -%}
+      {%- else -%}
+        {%- set devs = (l.stdout | from_json).blockdevices | default([]) -%}
+        {%- set d = devs | first if devs | length == 1 else {} -%}
+        {%- set s = d.serial | default('', true) | string | trim -%}
+        {%- if devs | length != 1 -%}
+          {%- set msg = 'lsblk lists ' ~ devs | length ~ ' devices for it, not one' -%}
+        {%- elif s == '' -%}
+          {%- set msg = 'lsblk reports no serial for it, so it cannot be told from another disk' -%}
+        {%- elif s.startswith('logdisk-') and not common_data_disk_serial.startswith('logdisk-') -%}
+          {%- set msg = 'its serial is ' ~ s ~ ': that is the /var/log disk of a VM, never a data disk - the name ' ~ common_data_disk_device ~ ' (-> ' ~ _data_disk_node ~ ') points at the wrong disk' -%}
+        {%- elif s != common_data_disk_serial -%}
+          {%- set msg = 'its serial is ' ~ s ~ ", this host's data disk has " ~ common_data_disk_serial ~ ' - the name ' ~ common_data_disk_device ~ ' (-> ' ~ _data_disk_node ~ ') points at another disk' -%}
+        {%- endif -%}
+      {%- endif -%}
+      {{- msg -}}
+
+# A whole disk with no partitions or holders, no file system or partition table in the udev data, not mounted, of the expected vendor and model and not an iSCSI volume, and larger than two windows.
+- name: Read whether lsblk agrees that the data disk is an unused, empty virtual disk
+  ansible.builtin.set_fact:
+    _data_disk_lsblk_problems: >-
+      {%- set l = _data_disk_lsblk -%}
+      {%- if _data_disk_blkid_says != 'nothing' or _data_disk_identity_problems != '' -%}not read
+      {%- elif l.rc | default(-1) != 0 or not (l.stdout | default('') | trim) is match('[{]') -%}lsblk did not answer: rc {{ l.rc | default('none') }}, {{ (l.stderr | default('') ~ ' ' ~ l.msg | default('')) | trim | truncate(160) }}
+      {%- else -%}
+        {%- set devs = (l.stdout | from_json).blockdevices | default([]) -%}
+        {%- set d = devs | first if devs | length == 1 else {} -%}
+        {%- set p = [] -%}
+        {%- if devs | length != 1 -%}{%- set p = p + ['lsblk lists ' ~ devs | length ~ ' devices'] -%}{%- endif -%}
+        {%- if d.type | default('') != 'disk' -%}{%- set p = p + ['type is ' ~ d.type | default('none') ~ ', not disk'] -%}{%- endif -%}
+        {%- if d.children | default([], true) | length > 0 -%}{%- set p = p + ['partitions or holders under it: ' ~ d.children | map(attribute='name') | join(', ')] -%}{%- endif -%}
+        {%- if d.fstype | default(none, true) is not none -%}{%- set p = p + ['udev names a filesystem: ' ~ d.fstype] -%}{%- endif -%}
+        {%- if d.pttype | default(none, true) is not none -%}{%- set p = p + ['udev names a partition table: ' ~ d.pttype] -%}{%- endif -%}
+        {%- if d.mountpoints | default([], true) | select | list | length > 0 -%}{%- set p = p + ['mounted at ' ~ d.mountpoints | select | join(', ')] -%}{%- endif -%}
+        {%- if not (d.vendor | default('', true) | trim) is match(common_data_disk_vendor | regex_escape)
+               or not (d.model | default('', true) | trim) is match(common_data_disk_model | regex_escape)
+               or d.tran | default('', true) == 'iscsi' -%}
+          {%- set p = p + ['not the own virtual disk of the VM: transport ' ~ (d.tran | default('none', true)) ~ ', vendor ' ~ (d.vendor | default('none', true) | trim) ~ ', model ' ~ (d.model | default('none', true) | trim) ~ ' (a Longhorn volume attaches as an iSCSI disk, vendor IET)'] -%}
+        {%- endif -%}
+        {%- if (d.size | default(0) | int) < 2 * (common_data_disk_zero_window_bytes | int) -%}{%- set p = p + ['size ' ~ d.size | default(0) ~ ' bytes, smaller than two read windows'] -%}{%- endif -%}
+        {{- p | join('; ') -}}
+      {%- endif -%}
+    _data_disk_size: >-
+      {{- ((_data_disk_lsblk.stdout | from_json).blockdevices | first).size | default(0) | int
+          if (_data_disk_lsblk.rc | default(-1) == 0 and (_data_disk_lsblk.stdout | default('') | trim) is match('[{]')
+              and (_data_disk_lsblk.stdout | from_json).blockdevices | default([]) | length == 1)
+          else 0 -}}
+
+# cmp against /dev/zero succeeds only if every byte of the window is zero. Skipped unless blkid and lsblk already agree.
+- name: Compare the first zero window of the data disk with zeros
+  ansible.builtin.command:
+    argv:
+      - cmp
+      - "--bytes={{ common_data_disk_zero_window_bytes }}"
+      - "{{ _data_disk_node }}"
+      - /dev/zero
+  register: _data_disk_zero_head
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  when:
+    - _data_disk_blkid_says == 'nothing'
+    - _data_disk_lsblk_problems == ''
+
+# The end of a disk holds a backup GPT and some RAID metadata, so it is checked separately.
+- name: Compare the last zero window of the data disk with zeros
+  ansible.builtin.command:
+    argv:
+      - cmp
+      - "--ignore-initial={{ (_data_disk_size | int) - (common_data_disk_zero_window_bytes | int) }}:0"
+      - "--bytes={{ common_data_disk_zero_window_bytes }}"
+      - "{{ _data_disk_node }}"
+      - /dev/zero
+  register: _data_disk_zero_tail
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  when:
+    - _data_disk_blkid_says == 'nothing'
+    - _data_disk_lsblk_problems == ''
+
+# Verdicts: absent (nothing to do), signature (data present, mount only), empty (proven, may be formatted), refuse (anything unclear). Doubt always ends in refuse.
+- name: Decide — format only a disk that every source proves empty
+  ansible.builtin.set_fact:
+    _data_disk_verdict: >-
+      {%- if _data_disk_blkid_says == 'absent' -%}absent
+      {%- elif _data_disk_blkid_says in ['signature', 'nothing'] and _data_disk_identity_problems != '' -%}refuse
+      {%- elif _data_disk_blkid_says == 'signature' -%}signature
+      {%- elif _data_disk_blkid_says == 'nothing' and _data_disk_lsblk_problems == ''
+             and _data_disk_zero_head.rc | default(-1) == 0
+             and _data_disk_zero_tail.rc | default(-1) == 0 -%}empty
+      {%- else -%}refuse
+      {%- endif -%}
+    _data_disk_reason: >-
+      {%- set h = _data_disk_zero_head -%}
+      {%- set t = _data_disk_zero_tail -%}
+      {%- if _data_disk_blkid_says in ['signature', 'nothing'] and _data_disk_identity_problems != '' -%}not this host's data disk: {{ _data_disk_identity_problems }}
+      {%- elif _data_disk_blkid_says != 'nothing' -%}{{ _data_disk_blkid_cause }}
+      {%- elif _data_disk_lsblk_problems != '' -%}blkid found nothing, but lsblk disagrees: {{ _data_disk_lsblk_problems }}
+      {%- elif h.rc | default(-1) != 0 -%}blkid and lsblk found nothing, but the first {{ common_data_disk_zero_window_bytes }} bytes are not proven zero: cmp rc {{ h.rc | default('none') }} {{ (h.stdout | default('') ~ ' ' ~ h.stderr | default('') ~ ' ' ~ (h.msg | default('') if h.msg | default('') != 'non-zero return code' else '')) | trim | truncate(200) }}
+      {%- elif t.rc | default(-1) != 0 -%}blkid and lsblk found nothing, but the last {{ common_data_disk_zero_window_bytes }} bytes are not proven zero: cmp rc {{ t.rc | default('none') }} {{ (t.stdout | default('') ~ ' ' ~ t.stderr | default('') ~ ' ' ~ (t.msg | default('') if t.msg | default('') != 'non-zero return code' else '')) | trim | truncate(200) }}
+      {%- else -%}blkid -p found nothing (rc 2, silent), lsblk shows an unused {{ _data_disk_size }}-byte virtual disk, first and last {{ common_data_disk_zero_window_bytes }} bytes read as zeros
+      {%- endif -%}
+
+# This role never wipes a disk. Whether content may go is a human decision. In --check the next task reports instead.
+- name: Refuse to write to a data disk that is neither proven empty nor carries a signature
+  ansible.builtin.assert:
+    that: _data_disk_verdict in ['absent', 'signature', 'empty']
+    fail_msg: >-
+      {{ inventory_hostname }}: {{ common_data_disk_device }} is not proven empty (or is not this
+      host's data disk at all), so NOTHING was written to it.
+      Cause: {{ (_data_disk_reason ~ '.') | replace('..', '.') }}
+      Look before deciding anything: sudo blkid -p {{ _data_disk_node }};
+      sudo wipefs --no-act {{ _data_disk_node }};
+      lsblk -o NAME,TYPE,TRAN,VENDOR,MODEL,SERIAL,FSTYPE,PTTYPE,MOUNTPOINTS {{ _data_disk_node }}.
+      This role never clears a disk — whether its content may go is a human
+      decision.
+    success_msg: >-
+      {{ inventory_hostname }}: {{ common_data_disk_device }} —
+      {{ {'absent': 'no such device, nothing to do',
+          'signature': 'carries data, left alone: ' ~ _data_disk_reason,
+          'empty': 'proven empty, ' ~ ('initialising' if common_data_disk_format | bool else 'left to the caller (common_data_disk_format is false)') ~ ': ' ~ _data_disk_reason,
+          'refuse': 'refused'}[_data_disk_verdict] }}
+  when: not ansible_check_mode
+
+- name: Report the data disk decision in check mode instead of refusing
+  ansible.builtin.debug:
+    msg: >-
+      Check mode — data disk {{ common_data_disk_device }}: a real run would
+      {{ {'signature': 'leave it alone (' ~ _data_disk_reason ~ ')',
+          'empty': ('FORMAT it (' if common_data_disk_format | bool else 'leave it to the caller, which writes (common_data_disk_format is false; ') ~ _data_disk_reason ~ ')',
+          'refuse': 'REFUSE and stop before any write (' ~ _data_disk_reason ~ ')'}[_data_disk_verdict] }}
+  when:
+    - ansible_check_mode
+    - _data_disk_verdict != 'absent'
+
+# Checked before the partition table is written: a failure after mklabel would leave a half-prepared disk.
+- name: Read whether mkfs.xfs is there
+  ansible.builtin.shell: command -v mkfs.xfs
+  register: _data_disk_mkfs_xfs
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  when: common_data_disk_fstype == 'xfs'
+
+- name: Refuse to partition a disk that cannot be formatted as XFS
+  ansible.builtin.assert:
+    that: _data_disk_mkfs_xfs.rc | default(-1) == 0
+    quiet: true
+    fail_msg: >-
+      {{ inventory_hostname }}: {{ common_data_disk_device }} is proven empty and would be formatted as XFS, but mkfs.xfs
+      is not installed (tasks/xfsprogs.yml installs xfsprogs before this file runs). NOTHING was written to the disk.
+  when:
+    - not ansible_check_mode
+    - _data_disk_verdict == 'empty'
+    - common_data_disk_format | bool
+    - common_data_disk_fstype == 'xfs'
+
+# From here on every task is guarded by verdict empty and common_data_disk_format.
+- name: Create GPT partition table on the data disk
+  ansible.builtin.command:
+    argv: [parted, -s, "{{ _data_disk_node }}", mklabel, gpt]
+  when:
+    - _data_disk_verdict == 'empty'
+    - common_data_disk_format | bool
+
+- name: Create a single partition spanning the whole data disk
+  ansible.builtin.command:
+    argv: [parted, -s, "{{ _data_disk_node }}", mkpart, primary, "{{ common_data_disk_fstype }}", 0%, 100%]
+  when:
+    - _data_disk_verdict == 'empty'
+    - common_data_disk_format | bool
+
+# Partition 1 of a SCSI disk is the node name with a 1 appended.
+- name: Format the data partition as ext4
+  ansible.builtin.command:
+    argv: [mkfs.ext4, -L, "{{ common_data_disk_label }}", "{{ _data_disk_node }}1"]
+  when:
+    - _data_disk_verdict == 'empty'
+    - common_data_disk_format | bool
+    - common_data_disk_fstype == 'ext4'
+
+- name: Format the data partition as XFS
+  ansible.builtin.command:
+    argv: [mkfs.xfs, -L, "{{ common_data_disk_label }}", "{{ _data_disk_node }}1"]
+  when:
+    - _data_disk_verdict == 'empty'
+    - common_data_disk_format | bool
+    - common_data_disk_fstype == 'xfs'

@@ -1,0 +1,78 @@
+# roles/pbs_verify_job: a Proxmox Backup Server verify job as code.
+# A job created by hand is gone after a rebuild of the backup server, and a flipped chunk would then
+# surface only at restore time.
+# Chain: read the jobs (read-only, also in --check), plan (a pure script, files/verify_job_plan.py),
+# create OR update only the keys that differ, read back, assert nothing is left to do. In --check
+# the plan is reported instead of applied. The calls carry no secrets.
+---
+- name: Keep the wanted job
+  ansible.builtin.set_fact:
+    _pbs_vj_want:
+      want:
+        id: "{{ pbs_verify_job_id }}"
+        store: "{{ pbs_verify_job_store }}"
+        schedule: "{{ pbs_verify_job_schedule }}"
+        outdated-after: "{{ pbs_verify_job_outdated_after }}"
+
+# Read-only, so it runs in --check as well: the plan below needs real data.
+- name: Read the verify jobs on the backup server
+  ansible.builtin.command: proxmox-backup-manager verify-job list --output-format json
+  register: _pbs_vj_list
+  changed_when: false
+  check_mode: false
+
+# The decision lives in a small script on the control node so it can be tested offline.
+- name: Work out what differs from the wanted job
+  ansible.builtin.command: python3 -I {{ role_path }}/files/verify_job_plan.py
+  args:
+    stdin: "{{ _pbs_vj_want | combine({'current': _pbs_vj_list.stdout}) | to_json }}"
+  register: _pbs_vj_plan_raw
+  delegate_to: localhost
+  become: false
+  changed_when: false
+  check_mode: false
+
+- name: Keep the plan
+  ansible.builtin.set_fact:
+    _pbs_vj_plan: "{{ _pbs_vj_plan_raw.stdout | from_json }}"
+
+# Only the differing keys are passed, so a setting someone set by hand on the live job is not
+# reverted.
+- name: Apply the plan (create, or update the differing keys only)
+  ansible.builtin.command:
+    argv: "{{ ['proxmox-backup-manager'] + _pbs_vj_plan.args }}"
+  when: _pbs_vj_plan.action != 'none' and not ansible_check_mode
+  changed_when: true
+
+# Pending drift shows as "changed" in the recap of a --check.
+- name: Dry run reports what a real run would do
+  ansible.builtin.debug:
+    msg: >-
+      verify job {{ pbs_verify_job_id }}: {{ _pbs_vj_plan.action }}
+      {{ _pbs_vj_plan.diff if _pbs_vj_plan.diff else '(matches the code, a real run changes nothing)' }}
+  changed_when: _pbs_vj_plan.action != 'none'
+  when: ansible_check_mode
+
+- name: Read the jobs back
+  ansible.builtin.command: proxmox-backup-manager verify-job list --output-format json
+  register: _pbs_vj_back
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Plan again on the read-back
+  ansible.builtin.command: python3 -I {{ role_path }}/files/verify_job_plan.py
+  args:
+    stdin: "{{ _pbs_vj_want | combine({'current': _pbs_vj_back.stdout}) | to_json }}"
+  register: _pbs_vj_after
+  delegate_to: localhost
+  become: false
+  changed_when: false
+  when: not ansible_check_mode
+
+# The read-back is planned again; anything but "none" means the job still differs.
+- name: The job on the backup server equals the code
+  ansible.builtin.assert:
+    that: (_pbs_vj_after.stdout | from_json).action == 'none'
+    fail_msg: "verify job {{ pbs_verify_job_id }} still differs after the run: {{ _pbs_vj_after.stdout }}"
+    quiet: true
+  when: not ansible_check_mode

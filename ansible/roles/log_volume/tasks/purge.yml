@@ -1,0 +1,201 @@
+# roles/log_volume phase 4, purge. Deletes the hidden old /var/log, the only irreversible step. It runs
+# behind five gates and keeps the archive as the way back.
+---
+
+# The operator types the short name of the host being purged, so a command aimed at the wrong host fails.
+- name: Gate 1 - the host named in the command must be this host
+  ansible.builtin.assert:
+    that:
+      - log_volume_purge | string | length > 0
+      - log_volume_purge | string == inventory_hostname_short
+    quiet: true
+    fail_msg: >-
+      {{ inventory_hostname }}: purge needs `-e log_volume_purge={{ inventory_hostname_short }}` (the name of THIS host, got
+      '{{ log_volume_purge | string }}'). It deletes the root filesystem's old {{ log_volume_path }}. Nothing was changed.
+
+- name: Judge how {{ log_volume_path }} is mounted (stops on a foreign or unreadable state)
+  ansible.builtin.include_tasks: mount_state.yml
+
+# Without the mount the old directory is the live one.
+- name: Gate 2 - the volume must be mounted
+  ansible.builtin.fail:
+    msg: >-
+      {{ inventory_hostname }}: {{ log_volume_path }} is not mounted from {{ log_volume_mapper_path }} (findmnt rc {{ _lv_findmnt.rc }},
+      state {{ _lv_mount_state }}). Without the volume the "old directory" IS the live one. Nothing was changed.
+  when: _lv_mount_state != 'adopted'
+
+- name: Gate 2 - as ext4 with the required options (tasks/mount_verify.yml)
+  ansible.builtin.include_tasks: mount_verify.yml
+
+- name: Look for the records of the archive and of an earlier purge
+  ansible.builtin.stat:
+    path: "{{ log_volume_state_dir }}/{{ item }}"
+  loop: [archived, purged]
+  register: _lv_records
+
+- name: Read the record of the archive
+  ansible.builtin.slurp:
+    src: "{{ log_volume_state_dir }}/archived"
+  register: _lv_archived_rec
+  when: _lv_records.results[0].stat.exists | default(false)
+
+- name: Work out what the record says
+  ansible.builtin.set_fact:
+    _lv_rec_lines: "{{ (_lv_archived_rec.content | default('') | b64decode).splitlines() if (_lv_records.results[0].stat.exists | default(false)) else [] }}"
+
+# The archive record must exist, be well formed (path and digest), and no purge record may exist.
+- name: Gate 3 - there is a verified archive, and the old copy has not been freed before
+  ansible.builtin.assert:
+    that:
+      - _lv_records.results[0].stat.exists
+      - not (_lv_records.results[1].stat.exists)
+      - _lv_rec_lines | length == 3
+      - _lv_rec_lines[1] is match('^path ' ~ (log_volume_path | regex_escape) ~ '/' ~ (log_volume_archive_dir | regex_escape) ~ '/[0-9]{8}T[0-9]{6}Z$')
+      - _lv_rec_lines[2] is match('^sha256=[0-9a-f]{64} files=[0-9]+ bytes=[0-9]+$')
+    quiet: true
+    fail_msg: >-
+      {{ inventory_hostname }}: no verified archive to rely on, or the old copy was freed already. archived record:
+      {{ _lv_records.results[0].stat.exists }}; purged record: {{ _lv_records.results[1].stat.exists }}; the record reads
+      {{ _lv_rec_lines | default([]) }}. Run `--tags adopt` first (it archives and proves the archive). Nothing was deleted.
+
+# Not run in a dry run: the checks that need the bind mount only run in a real run.
+- name: Free the hidden old directory
+  when: not ansible_check_mode
+  block:
+    - name: Reach the hidden directory and prove it is the root filesystem's (tasks/hidden_open.yml)
+      ansible.builtin.include_tasks: hidden_open.yml
+
+    - name: Digest of the hidden directory now
+      ansible.builtin.command:
+        argv: [python3, -I, "{{ log_volume_scratch_dir }}/tree_digest.py", "{{ _lv_hidden }}"]
+      register: _lv_dig_old
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Digest of the archive now
+      ansible.builtin.command:
+        argv: [python3, -I, "{{ log_volume_scratch_dir }}/tree_digest.py", "{{ _lv_rec_lines[1] | regex_replace('^path ', '') }}"]
+      register: _lv_dig_new
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # Three digests must be equal: the hidden directory now, the archive now, the one stored by adopt.
+    # If an earlier purge attempt removed part of the directory, the archive is the one complete copy,
+    # and a person decides.
+    - name: Gate 5 - hidden directory, archive and the record say the same
+      ansible.builtin.assert:
+        that:
+          - _lv_dig_old.rc == 0
+          - _lv_dig_new.rc == 0
+          - _lv_dig_old.stdout | trim == _lv_dig_new.stdout | trim
+          - _lv_dig_old.stdout | trim == _lv_rec_lines[2] | trim
+        quiet: true
+        fail_msg: >-
+          {{ inventory_hostname }}: the digests disagree. hidden now: rc {{ _lv_dig_old.rc }} {{ _lv_dig_old.stdout | default('') | trim }};
+          archive now: rc {{ _lv_dig_new.rc }} {{ _lv_dig_new.stdout | default('') | trim }}; recorded by adopt:
+          {{ _lv_rec_lines[2] | default('') }}. Something changed one of them since adopt - or an earlier purge attempt
+          (a `purge-started` record in {{ log_volume_state_dir }}) deleted part of the hidden directory: the archive is then the
+          one complete copy, and a person decides what to do with it. Nothing was deleted by this run.
+
+    - name: Read the time of this attempt
+      ansible.builtin.command:
+        argv: [date, -u, "+%Y%m%dT%H%M%SZ"]
+      register: _lv_pts
+      changed_when: false
+      check_mode: false
+
+    # Written before the first delete and never overwritten (force: false). If the delete is interrupted,
+    # this file is what stops any later step from treating a half-empty directory as complete.
+    - name: Record that a purge was started (before it deletes anything)
+      ansible.builtin.copy:
+        dest: "{{ log_volume_state_dir }}/purge-started"
+        owner: "{{ log_volume_owner }}"
+        group: "{{ log_volume_group }}"
+        mode: "0644"
+        force: false
+        content: |
+          purge-started {{ _lv_pts.stdout | trim }}
+          archive {{ _lv_rec_lines[1] | regex_replace('^path ', '') }}
+          The old {{ log_volume_path }} of the root filesystem may be half deleted from here on; the way back (log_volume back) refuses.
+
+    - name: Read the record of the attempt back
+      ansible.builtin.stat:
+        path: "{{ log_volume_state_dir }}/purge-started"
+      register: _lv_pstarted
+      check_mode: false
+
+    # No record, no delete.
+    - name: Stop when the attempt is not on disk (nothing has been deleted yet)
+      ansible.builtin.assert:
+        that:
+          - _lv_pstarted.stat.exists
+          - _lv_pstarted.stat.isreg | default(false)
+          - _lv_pstarted.stat.size | default(0) > 0
+        quiet: true
+        fail_msg: >-
+          {{ inventory_hostname }}: {{ log_volume_state_dir }}/purge-started could not be written or read back. The delete does not
+          start without it - it is what keeps the way back from treating a half-deleted old directory as the system's logs.
+          Nothing was deleted.
+
+    # find -xdev -delete: stays on one filesystem and removes the contents, not the directory itself.
+    - name: Delete the contents of the hidden directory (it stays, empty)
+      ansible.builtin.command:
+        argv: [find, "{{ _lv_hidden }}", -xdev, -mindepth, "1", -delete]
+      changed_when: true
+
+    - name: Read what is left
+      ansible.builtin.command:
+        argv: [find, "{{ _lv_hidden }}", -xdev, -mindepth, "1"]
+      register: _lv_left
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Digest of the archive after the delete
+      ansible.builtin.command:
+        argv: [python3, -I, "{{ log_volume_scratch_dir }}/tree_digest.py", "{{ _lv_rec_lines[1] | regex_replace('^path ', '') }}"]
+      register: _lv_dig_after
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # Read back both sides of the delete: nothing left behind, archive digest unchanged.
+    - name: The old directory is empty and the archive is untouched
+      ansible.builtin.assert:
+        that:
+          - _lv_left.rc == 0
+          - _lv_left.stdout | trim == ''
+          - _lv_dig_after.rc == 0
+          - _lv_dig_after.stdout | trim == _lv_rec_lines[2] | trim
+        quiet: true
+        fail_msg: >-
+          {{ inventory_hostname }}: after the delete the hidden directory still holds
+          '{{ _lv_left.stdout | default('') | trim | truncate(200) }}' (find rc {{ _lv_left.rc }}) or the archive reads
+          rc {{ _lv_dig_after.rc }} {{ _lv_dig_after.stdout | default('') | trim }} instead of the recorded digest. Look before
+          anything else is run.
+
+    # A second record, so a repeat run refuses at gate 3.
+    - name: Record the purge
+      ansible.builtin.copy:
+        dest: "{{ log_volume_state_dir }}/purged"
+        owner: "{{ log_volume_owner }}"
+        group: "{{ log_volume_group }}"
+        mode: "0644"
+        content: |
+          purged the old {{ log_volume_path }} of the root filesystem, whose archive of {{ _lv_rec_lines[0] | regex_replace('^archived ', '') }} is
+          {{ _lv_rec_lines[1] | regex_replace('^path ', '') }}
+
+  always:
+    - name: Let go of the bind mount (tasks/hidden_close.yml)
+      ansible.builtin.include_tasks: hidden_close.yml
+
+- name: Say what a real run would do (check mode)
+  ansible.builtin.debug:
+    msg: >-
+      Check mode - purge on {{ inventory_hostname }}: gates 1-3 (the name, the mount, the archive record) read as passed. Gates 4 and 5
+      (device numbers and digests of the hidden directory) and the scan for processes that still hold a file of it open need the bind
+      mount, which a dry run does not make: they run only in a real run, in front of the delete. A real run would then delete the
+      contents of the root filesystem's old {{ log_volume_path }} (archive: {{ _lv_rec_lines[1] | default('?') }}).
+  when: ansible_check_mode

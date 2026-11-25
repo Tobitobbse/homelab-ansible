@@ -1,0 +1,7 @@
+# roles/rke2_etcd_offsite: a copy of the RKE2 etcd snapshots off the cluster. See the role's README.md.
+---
+# Pick up new or changed units.
+- name: Reload systemd for the etcd offsite copy
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: not ansible_check_mode

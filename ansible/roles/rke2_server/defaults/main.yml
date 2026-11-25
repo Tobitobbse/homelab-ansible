@@ -1,0 +1,27 @@
+# roles/rke2_server: RKE2 control-plane nodes: the first one bootstraps, further ones join one at a time. See the role's README.md.
+
+# Pin rke2_version for a reproducible install; an empty version takes the newest of the channel.
+rke2_channel: "stable"
+rke2_version: ""
+
+# Inventory group of the control-plane nodes; its first member bootstraps.
+rke2_server_group: "rke2_servers"
+
+# Off keeps the kubelet's own garbage-collection defaults on servers; on writes the explicit thresholds.
+rke2_server_kubelet_gc_explicit: false
+
+# A stable address (a load balancer or virtual name) so members and workers do not depend on one server.
+rke2_api_host: "{{ k8s_api_host | default(inventory_hostname) }}"
+rke2_api_port: 6443
+rke2_supervisor_port: 9345
+
+rke2_tls_sans: []
+rke2_disable: []
+rke2_taint_servers: true
+
+# Cron expression and number of local snapshots to keep.
+rke2_etcd_snapshot_schedule: "0 */12 * * *"
+rke2_etcd_snapshot_retention: 5
+
+rke2_kubeconfig_local_path: "{{ kubeconfig_path }}"
+rke2_kubeconfig_context: "{{ kubeconfig_context }}"

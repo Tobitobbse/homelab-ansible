@@ -1,0 +1,7 @@
+# roles/ca_trust: the cluster CA in the system trust store. See the role's README.md.
+# Rebuilds /etc/ssl/certs/ca-certificates.crt from everything in /usr/local/share/ca-certificates.
+# Idempotent and quick, and the only step that makes the installed file count for anything.
+- name: Rebuild the system trust store
+  ansible.builtin.command: update-ca-certificates
+  changed_when: true
+  when: ca_trust_system_store | bool

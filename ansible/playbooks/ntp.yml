@@ -1,0 +1,20 @@
+# playbooks/ntp.yml: the local time servers first, then every other host as their client.
+# Order matters: the client role asks chronyd whether the servers answer, so they must be serving
+# before the clients are pointed at them.
+---
+
+# The hosts of the group time_servers (chrony with an allow list and an upstream).
+- name: Serve time to the local network
+  hosts: time_servers
+  gather_facts: true
+  roles:
+    - ntp_server
+
+# Every host that is not a server adds them to its sources and verifies that they answer.
+# Widen `hosts` to other groups as needed; servers themselves are refused by the role.
+- name: Take the time from the local servers
+  hosts: control
+  gather_facts: true
+  become: true
+  roles:
+    - ntp_client

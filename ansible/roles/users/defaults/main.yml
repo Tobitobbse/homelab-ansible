@@ -1,0 +1,8 @@
+# roles/users: accounts from one list; authorized_keys set to exactly the committed key registry. See the role's README.md.
+# One list for all accounts of a host: name, comment, groups, password_hash (a crypt hash, or "!" for no password) and sudo_nopasswd.
+# Set it per group or per host in the inventory.
+managed_users: []
+
+# Directory of committed public keys, one file per local user, host and remote account (roles/ssh_keys writes them).
+# The accounts' authorized_keys are set to exactly these files.
+authorized_keys_registry: "{{ repo_root }}/ansible/files/authorized_keys"

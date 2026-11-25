@@ -1,0 +1,14 @@
+#jinja2: trim_blocks: True, lstrip_blocks: True
+# roles/common: base setup of an Ubuntu VM: disk growth, a data disk found by its stable id, sshd hardening with guards. See the role's README.md.
+# deb822 format: one stanza for the archive and one for security updates, because a proxy usually serves them as separate repositories. The distribution's keyring still signs everything.
+Types: deb
+URIs: {{ artifact_proxy_url }}/{{ artifact_generic_base.ubuntu_archive }}
+Suites: {{ ansible_facts.distribution_release }} {{ ansible_facts.distribution_release }}-updates {{ ansible_facts.distribution_release }}-backports
+Components: main restricted universe multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+
+Types: deb
+URIs: {{ artifact_proxy_url }}/{{ artifact_generic_base.ubuntu_security }}
+Suites: {{ ansible_facts.distribution_release }}-security
+Components: main restricted universe multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg

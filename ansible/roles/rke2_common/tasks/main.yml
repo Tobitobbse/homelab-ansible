@@ -1,0 +1,292 @@
+# roles/rke2_common: node prerequisites for RKE2 and Longhorn, with kubelet thresholds checked before they are written. See the role's README.md.
+
+- name: Require the cluster join token
+  ansible.builtin.assert:
+    that: rke2_token is defined and rke2_token | length > 0
+    fail_msg: rke2_token is not set; put it in an encrypted vars file (ansible-vault) for the cluster.
+    quiet: true
+  no_log: true
+
+# Validate before writing: a kubelet that rejects its configuration leaves the cluster. Percentages must be whole
+# percents (a bare number is read as bytes) and image garbage collection must start below the eviction line,
+# otherwise the node is evicted before it cleans up.
+- name: Refuse kubelet disk thresholds that would stop the kubelet or invert the order
+  ansible.builtin.assert:
+    that:
+      - rke2_eviction_hard_nodefs is match('^[0-9]+%$')
+      - rke2_eviction_hard_nodefs_inodes is match('^[0-9]+%$')
+      - rke2_eviction_minimum_reclaim is match('^[0-9]+%$')
+      - rke2_image_gc_low_percent | int > 0
+      - rke2_image_gc_low_percent | int < rke2_image_gc_high_percent | int
+      - rke2_image_gc_high_percent | int <= 100
+      - rke2_image_gc_high_percent | int < 100 - (rke2_eviction_hard_nodefs | regex_replace('%$', '') | int)
+    quiet: true
+    fail_msg: >-
+      Kubelet disk thresholds are inconsistent: image-gc low
+      {{ rke2_image_gc_low_percent }} %, high {{ rke2_image_gc_high_percent }} %,
+      eviction-hard nodefs.available<{{ rke2_eviction_hard_nodefs }},
+      nodefs.inodesFree<{{ rke2_eviction_hard_nodefs_inodes }}, minimum reclaim
+      {{ rke2_eviction_minimum_reclaim }} (the last three must be whole percents,
+      a bare number would be read as bytes). Needs
+      0 < low < high, and high below {{ 100 - (rke2_eviction_hard_nodefs | regex_replace('%$', '') | int) }}
+      (= 100 minus the eviction threshold), otherwise the clean-up starts after
+      the eviction or the kubelet does not start. Nothing was written.
+
+# iSCSI and NFS client tools are what Longhorn volumes and NFS-backed volumes need on every node.
+- name: Install packages required by RKE2 and Longhorn
+  ansible.builtin.apt:
+    name: "{{ rke2_packages + rke2_extra_packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Enable and start iscsid (Longhorn prerequisite)
+  ansible.builtin.service:
+    name: iscsid
+    enabled: true
+    state: started
+
+# multipathd can claim the block devices a replicated-storage engine attaches. Stop it, mask it, then assert it is
+# gone. Units that do not exist on this image are skipped rather than failing.
+- name: Look for the multipathd units before touching them
+  ansible.builtin.stat:
+    path: "/usr/lib/systemd/system/{{ item }}"
+  loop:
+    - multipathd.socket
+    - multipathd.service
+  register: _multipathd_units
+  when: rke2_disable_multipathd | bool
+
+# Socket activation restarts the daemon on the next connection unless the socket is stopped first.
+- name: Stop multipathd — the socket FIRST, or it restarts the daemon behind us
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    state: stopped
+  loop: "{{ _multipathd_units.results | default([])
+            | selectattr('stat.exists', 'defined') | selectattr('stat.exists')
+            | map(attribute='item') | list }}"
+  when: rke2_disable_multipathd | bool
+
+- name: Mask multipathd, so no socket, udev rule or package upgrade revives it
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    masked: true
+  loop: "{{ _multipathd_units.results | default([])
+            | selectattr('stat.exists', 'defined') | selectattr('stat.exists')
+            | map(attribute='item') | list }}"
+  when: rke2_disable_multipathd | bool
+
+# Reads the service state; it changes nothing, so it also runs in check mode.
+- name: Ask the node what multipathd is doing now
+  ansible.builtin.command: systemctl is-active multipathd.service
+  register: _multipathd_state
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: rke2_disable_multipathd | bool
+
+- name: Report multipathd's state in a dry run, where the tasks above were skipped
+  ansible.builtin.debug:
+    msg: >-
+      multipathd is currently '{{ _multipathd_state.stdout | trim }}' on
+      {{ inventory_hostname }}. A real run would stop and mask it.
+  when:
+    - rke2_disable_multipathd | bool
+    - ansible_check_mode
+
+# The role's guarantee, tested on the node itself instead of trusting the tasks above.
+- name: Fail loudly if multipathd survived — a live multipathd can eat a Longhorn volume
+  ansible.builtin.assert:
+    that: _multipathd_state.stdout | trim != 'active'
+    fail_msg: >-
+      multipathd is STILL active on {{ inventory_hostname }} after the mask.
+      Do not attach Longhorn volumes here until this is understood: check
+      `systemctl status multipathd.socket` and `multipath -ll`.
+    success_msg: >-
+      multipathd is '{{ _multipathd_state.stdout | trim }}' — Longhorn's block
+      devices cannot be claimed on this node.
+  when:
+    - rke2_disable_multipathd | bool
+    - not ansible_check_mode
+
+# The kubelet refuses to start with swap on; turn it off now and in /etc/fstab so a reboot keeps it off.
+- name: Check for active swap
+  ansible.builtin.command: swapon --noheadings --show
+  register: _swap_active
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+- name: Disable swap for the running system
+  ansible.builtin.command: swapoff -a
+  when: _swap_active.stdout | trim | length > 0
+  changed_when: true
+
+- name: Disable swap permanently in /etc/fstab
+  ansible.builtin.replace:
+    path: /etc/fstab
+    regexp: '^(?!#)(.*\sswap\s.*)$'
+    replace: '# \1   # disabled: Kubernetes requires swap off'
+
+# Written to modules-load.d for the next boot and loaded immediately, so the first run needs no reboot.
+- name: Persist required kernel modules
+  ansible.builtin.copy:
+    dest: /etc/modules-load.d/rke2.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      {% for module in rke2_kernel_modules + rke2_extra_kernel_modules %}
+      {{ module }}
+      {% endfor %}
+
+- name: Load the kernel modules right now
+  ansible.builtin.command: "modprobe {{ item }}"
+  loop: "{{ rke2_kernel_modules + rke2_extra_kernel_modules }}"
+  changed_when: false
+
+# Forwarding for pod traffic; raised inotify limits because many pods watch many files.
+- name: Set sysctls required for Kubernetes networking
+  ansible.posix.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    sysctl_file: /etc/sysctl.d/99-rke2.conf
+    sysctl_set: true
+    reload: true
+  loop:
+    - { key: net.bridge.bridge-nf-call-iptables, value: "1" }
+    - { key: net.bridge.bridge-nf-call-ip6tables, value: "1" }
+    - { key: net.ipv4.ip_forward, value: "1" }
+    - { key: fs.inotify.max_user_instances, value: "8192" }
+    - { key: fs.inotify.max_user_watches, value: "524288" }
+
+- name: Put the RKE2 tools and kubeconfig into every login shell
+  ansible.builtin.copy:
+    dest: /etc/profile.d/rke2.sh
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      export PATH="$PATH:{{ rke2_bin_dir }}"
+      export CRI_CONFIG_FILE=/var/lib/rancher/rke2/agent/etc/crictl.yaml
+      {{ "export KUBECONFIG=" ~ rke2_kubeconfig if rke2_is_server
+         else "# agent node: no admin kubeconfig exists here, by design" }}
+
+# Everything below is only written after the gate proved the proxy serves every declared repository to an
+# anonymous client. A mirror that cannot answer would take image pulls down with it.
+- name: Refuse the switch if containerd could not pull through the artifact proxy from here
+  ansible.builtin.import_role:
+    name: artifact_proxy_gate
+  vars:
+    artifact_proxy_gate_consumer: "containerd"
+    artifact_proxy_gate_netrc: "{{ '/etc/apt/auth.conf.d/proxy.conf' if artifact_proxy_reader_enabled | bool else '' }}"
+  when: artifact_proxy_enabled | bool
+
+- name: Create the RKE2 configuration directory
+  ansible.builtin.file:
+    path: "{{ rke2_config_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# diff is off because the rendered file contains the reader credential.
+- name: Point containerd at the artifact proxy for every registry
+  ansible.builtin.template:
+    src: registries.yaml.j2
+    dest: "{{ rke2_config_dir }}/registries.yaml"
+    owner: root
+    group: root
+    mode: "{{ '0600' if artifact_proxy_reader_enabled | bool else '0644' }}"
+  diff: false
+  when: artifact_proxy_enabled | bool
+  notify: Restart rke2 service
+
+- name: Remove the mirror configuration when the proxy is switched off
+  ansible.builtin.file:
+    path: "{{ rke2_config_dir }}/registries.yaml"
+    state: absent
+  when: not (artifact_proxy_enabled | bool)
+  notify: Restart rke2 service
+
+# Proxy first. `failed_when: false` so the following tasks can decide between falling back and failing.
+- name: Fetch the RKE2 installer through the artifact proxy
+  ansible.builtin.get_url:
+    url: "{{ artifact_base_get_rke2 }}/install.sh"
+    dest: "{{ rke2_installer_path }}"
+    owner: root
+    group: root
+    mode: "0755"
+    timeout: "{{ rke2_installer_timeout }}"
+  register: _rke2_installer
+  failed_when: false
+  when: artifact_proxy_enabled | bool
+
+# A proxy that answers 200 with an error page would otherwise be executed as a shell script.
+- name: Check that what the artifact proxy served is the installer script
+  ansible.builtin.command: grep -q INSTALL_RKE2 {{ rke2_installer_path }}
+  register: _rke2_installer_valid
+  changed_when: false
+  failed_when: false
+  when:
+    - artifact_proxy_enabled | bool
+    - not ansible_check_mode
+    - _rke2_installer.status_code | default(0) == 200
+
+# Fallback, taken when the proxy is off, or failed or served garbage and strict mode is not on.
+- name: Fetch the RKE2 installer from upstream
+  ansible.builtin.get_url:
+    url: "{{ artifact_generic_upstream.get_rke2 }}"
+    dest: "{{ rke2_installer_path }}"
+    owner: root
+    group: root
+    mode: "0755"
+    timeout: "{{ rke2_installer_timeout }}"
+  register: _rke2_installer_upstream
+  when: >-
+    (not (artifact_proxy_enabled | bool))
+    or ((_rke2_installer is failed or _rke2_installer.status_code | default(0) != 200
+         or _rke2_installer_valid.rc | default(0) != 0)
+        and not (artifact_proxy_strict | bool))
+
+- name: Say plainly that the proxy was bypassed
+  ansible.builtin.debug:
+    msg: >-
+      The artifact proxy did not serve {{ artifact_base_get_rke2 }} — the installer
+      came from {{ artifact_generic_upstream.get_rke2 }} instead. The node is
+      fine; the proxying is not. Check the remote repository behind artifact_base_get_rke2 in the proxy.
+      Set artifact_proxy_strict: true to make
+      this a hard failure instead.
+  when:
+    - artifact_proxy_enabled | bool
+    - not ansible_check_mode
+    - _rke2_installer_upstream is not skipped
+
+- name: Report in a dry run which installer source would be used
+  ansible.builtin.debug:
+    msg: >-
+      Dry run: nothing was fetched. A real run would ask
+      {{ artifact_base_get_rke2 }} first
+      {{ 'and stop there — artifact_proxy_strict is on'
+         if artifact_proxy_strict | bool
+         else 'and fall back to ' ~ artifact_generic_upstream.get_rke2 ~ ' if it does not answer' }}.
+  when:
+    - artifact_proxy_enabled | bool
+    - ansible_check_mode
+
+# Strict mode means: never go around the proxy. Stop here instead of installing from the internet.
+- name: Refuse to install from upstream in strict mode
+  ansible.builtin.assert:
+    that:
+      - _rke2_installer.status_code | default(0) == 200
+      - _rke2_installer_valid.rc | default(0) == 0
+    fail_msg: >-
+      artifact_proxy_strict is on and {{ artifact_base_get_rke2 }} answered
+      {{ _rke2_installer.status_code | default('nothing') }}. Nothing was
+      installed. Either the remote repository behind it does not exist, or
+      The artifact proxy is down — and in strict mode this node is not allowed to go
+      around it.
+  when:
+    - artifact_proxy_enabled | bool
+    - artifact_proxy_strict | bool
+    - not ansible_check_mode

@@ -1,0 +1,181 @@
+# roles/local_path_storage: the local-path provisioner for a single-node cluster, on its own data disk. See the role's README.md.
+
+# A provisioner that is Running proves nothing about storage. This writes a token from a pod
+# through a real claim and reads it back from the node's file system, then cleans up in every
+# case: the block's `always` section removes the namespace, the volume and the directory.
+- name: Probe storage through a real claim
+  block:
+    - name: Make a token for this run
+      ansible.builtin.set_fact:
+        _lps_token: "{{ now(utc=true).strftime('%Y%m%dT%H%M%SZ') }}-{{ 2147483647 | random }}"
+        _lps_pv_name: ""
+        _lps_pv_path: ""
+        _lps_path_ok: false
+
+    # A previous run that was killed leaves its namespace behind; start from nothing.
+    - name: Remove a probe left over from an interrupted run
+      ansible.builtin.command:
+        argv:
+          - "{{ rke2_bin_dir }}/kubectl"
+          - --kubeconfig={{ rke2_kubeconfig }}
+          - delete
+          - namespace
+          - "{{ local_path_storage_probe_namespace }}"
+          - --ignore-not-found
+          - --wait=true
+          - --timeout=120s
+      changed_when: false
+
+    - name: Create the claim and the writing pod
+      ansible.builtin.command:
+        argv:
+          - "{{ rke2_bin_dir }}/kubectl"
+          - --kubeconfig={{ rke2_kubeconfig }}
+          - apply
+          - -f
+          - "-"
+        stdin: "{{ lookup('ansible.builtin.template', 'local-path-probe.yaml.j2') }}"
+      changed_when: false
+
+    - name: Wait for the pod to have written its file
+      ansible.builtin.command:
+        argv:
+          - "{{ rke2_bin_dir }}/kubectl"
+          - --kubeconfig={{ rke2_kubeconfig }}
+          - -n
+          - "{{ local_path_storage_probe_namespace }}"
+          - wait
+          - pod/local-path-probe
+          - --for=jsonpath={.status.phase}=Succeeded
+          - --timeout=300s
+      changed_when: false
+
+    - name: Read which volume the claim got
+      ansible.builtin.command:
+        argv:
+          - "{{ rke2_bin_dir }}/kubectl"
+          - --kubeconfig={{ rke2_kubeconfig }}
+          - -n
+          - "{{ local_path_storage_probe_namespace }}"
+          - get
+          - pvc/local-path-probe
+          - -o
+          - jsonpath={.spec.volumeName}
+      register: _lps_pvc
+      changed_when: false
+
+    # hostPath or local, depending on the provisioner version: one of the two fields is empty.
+    - name: Read where that volume lives on the node
+      ansible.builtin.command:
+        argv:
+          - "{{ rke2_bin_dir }}/kubectl"
+          - --kubeconfig={{ rke2_kubeconfig }}
+          - get
+          - pv/{{ _lps_pvc.stdout | trim }}
+          - -o
+          - jsonpath={.spec.hostPath.path}{.spec.local.path}
+      register: _lps_pv
+      changed_when: false
+      when: _lps_pvc.stdout | trim | length > 0
+
+    - name: Remember the volume for the cleanup
+      ansible.builtin.set_fact:
+        _lps_pv_name: "{{ _lps_pvc.stdout | trim }}"
+        _lps_pv_path: "{{ _lps_pv.stdout | default('') | trim }}"
+        _lps_path_ok: >-
+          {{ (_lps_pv.stdout | default('') | trim)
+             is match('^' ~ (local_path_storage_path | regex_escape) ~ '/pvc-[0-9a-f-]+_'
+                      ~ (local_path_storage_probe_namespace | regex_escape) ~ '_local-path-probe$') }}
+
+    # The path must match the pattern exactly: it is also what the cleanup deletes, so a path
+    # outside the data disk is never removed.
+    - name: The volume is a directory under the data disk
+      ansible.builtin.assert:
+        that: _lps_path_ok | bool
+        fail_msg: >-
+          The probe claim got PV '{{ _lps_pv_name }}' at '{{ _lps_pv_path }}'.
+          Expected {{ local_path_storage_path }}/pvc-<uid>_{{ local_path_storage_probe_namespace }}_local-path-probe.
+          An empty path means the PV was not provisioned by local-path; a
+          different prefix means config.json in the local-path-config ConfigMap
+          does not point at the data disk.
+        success_msg: "{{ _lps_pv_path }}"
+
+    - name: Read the file from the node's file system
+      ansible.builtin.slurp:
+        src: "{{ _lps_pv_path }}/probe.txt"
+      register: _lps_file
+
+    # The pod can only succeed by writing somewhere; this proves it wrote into the directory the
+    # volume names.
+    - name: The node holds exactly what the pod wrote
+      ansible.builtin.assert:
+        that: (_lps_file.content | b64decode) == _lps_token
+        fail_msg: >-
+          {{ _lps_pv_path }}/probe.txt holds '{{ _lps_file.content | b64decode | truncate(80) }}',
+          the pod wrote '{{ _lps_token }}'. The pod succeeded, so it wrote
+          SOMEWHERE — just not into the directory the PV names.
+        success_msg: >-
+          Written by a pod as nobody, read back from {{ _lps_pv_path }} on
+          {{ inventory_hostname }}: local-path storage works.
+
+  rescue:
+    - name: Collect what the cluster says about the probe
+      ansible.builtin.command:
+        argv:
+          - "{{ rke2_bin_dir }}/kubectl"
+          - --kubeconfig={{ rke2_kubeconfig }}
+          - -n
+          - "{{ local_path_storage_probe_namespace }}"
+          - get
+          - events
+          - --sort-by=.lastTimestamp
+      register: _lps_events
+      changed_when: false
+      failed_when: false
+
+    - name: Stop with the probe's own events
+      ansible.builtin.fail:
+        msg: >-
+          The storage probe failed at "{{ ansible_failed_task.name }}":
+          {{ ansible_failed_result.msg | default(ansible_failed_result.stderr | default('')) }}.
+          Events in {{ local_path_storage_probe_namespace }}:
+          {{ _lps_events.stdout_lines | default([]) | join(' | ') }}.
+          ErrImagePull = the node cannot reach the image registry; Pending with
+          "waiting for first consumer" = the pod never scheduled; a helper-pod
+          error = the provisioner cannot create the directory on the data disk.
+
+  always:
+    - name: Remove the probe namespace
+      ansible.builtin.command:
+        argv:
+          - "{{ rke2_bin_dir }}/kubectl"
+          - --kubeconfig={{ rke2_kubeconfig }}
+          - delete
+          - namespace
+          - "{{ local_path_storage_probe_namespace }}"
+          - --ignore-not-found
+          - --wait=true
+          - --timeout=120s
+      changed_when: false
+      failed_when: false
+
+    - name: Remove the probe's released volume
+      ansible.builtin.command:
+        argv:
+          - "{{ rke2_bin_dir }}/kubectl"
+          - --kubeconfig={{ rke2_kubeconfig }}
+          - delete
+          - pv/{{ _lps_pv_name }}
+          - --ignore-not-found
+          - --wait=true
+          - --timeout=60s
+      changed_when: false
+      failed_when: false
+      when: _lps_pv_name | default('') | length > 0
+
+    # Only when the path passed the pattern check above.
+    - name: Remove the probe's directory from the data disk
+      ansible.builtin.file:
+        path: "{{ _lps_pv_path }}"
+        state: absent
+      when: _lps_path_ok | default(false) | bool

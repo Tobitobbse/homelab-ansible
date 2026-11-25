@@ -1,0 +1,81 @@
+# roles/loki: Loki as a log store through helm_release. See the role's README.md.
+---
+
+# One play variable names the cluster, one names its credentials; they must agree.
+- name: Check that target_cluster and target_kubeconfig name the same cluster
+  ansible.builtin.assert:
+    that:
+      - target_cluster in cluster_kubeconfigs
+      - (cluster_kubeconfigs[target_cluster] | expanduser) == (target_kubeconfig | expanduser)
+    fail_msg: >-
+      target_cluster is "{{ target_cluster }}" but target_kubeconfig is {{ target_kubeconfig }}. Set both in the play's vars block.
+    quiet: true
+
+# Read-only, so it runs in --check.
+- name: Read the StorageClass the volume asks for
+  ansible.builtin.command: >-
+    {{ kubectl_bin | expanduser }} get storageclass {{ loki_storage_class }} -o name
+  environment:
+    KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+  register: _loki_sc
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+- name: Require the Loki image and chart checksum you tested
+  ansible.builtin.assert:
+    that:
+      - loki_image is search('^[^:@]+:[^@]+@sha256:[0-9a-f]{64}$')
+      - loki_chart_sha256 | length == 64
+    fail_msg: >-
+      Set loki_image to registry/repository:tag@sha256:<digest> and loki_chart_sha256 to the checksum
+      of the chart archive for loki_chart_version: the role installs exactly what you tested.
+    quiet: true
+
+# The role creates neither: the namespace is installed with `create_namespace: false` and the
+# class is yours to provide. Without the class the volume claim stays Pending and the install
+# times out with an uninformative message; fail with the cause instead.
+- name: Refuse to install Loki before its namespace and StorageClass exist
+  ansible.builtin.assert:
+    that: _loki_sc.rc == 0
+    fail_msg: >-
+      StorageClass {{ loki_storage_class }} does not exist. Create the namespace and the StorageClass first, then this role.
+    quiet: true
+
+- name: Ensure the rendered-values directory exists
+  ansible.builtin.file:
+    path: "{{ helm_values_cluster_dir }}"
+    state: directory
+    mode: "0700"
+
+# Rendered outside the repository, mode 0600; the helm role diffs it against the release.
+- name: Render the Loki values
+  ansible.builtin.template:
+    src: values.yaml.j2
+    dest: "{{ helm_values_cluster_dir }}/loki.yaml"
+    mode: "0600"
+  register: _loki_values
+
+# Single binary on one node, filesystem storage: the simplest deployment that keeps logs on
+# a volume. The chart is installed by version and its checksum is pinned in the inventory.
+- name: Install Loki
+  ansible.builtin.include_role:
+    name: helm_release
+  vars:
+    helm_release_name: loki
+    helm_release_chart: loki
+    helm_release_repo: https://grafana-community.github.io/helm-charts
+    helm_release_version: "{{ loki_chart_version }}"
+    helm_release_namespace: "{{ loki_namespace }}"
+    helm_release_create_namespace: false
+    helm_release_values_file: "{{ helm_values_cluster_dir }}/loki.yaml"
+    helm_release_values_rendered_changed: "{{ _loki_values is changed }}"
+
+# Skipped in --check: nothing was installed.
+- name: Wait for the StatefulSet to be ready
+  ansible.builtin.command: >-
+    {{ kubectl_bin | expanduser }} -n {{ loki_namespace }} rollout status statefulset/loki --timeout=300s
+  environment:
+    KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+  changed_when: false
+  when: not ansible_check_mode

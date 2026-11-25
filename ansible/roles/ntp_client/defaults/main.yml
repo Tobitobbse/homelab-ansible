@@ -1,0 +1,39 @@
+# roles/ntp_client: chrony using the local time servers, with chronyd asked whether they answer. See the role's README.md.
+---
+
+# The local time servers, read from the inventory instead of copied here: every host in the group
+# time_servers, by its node_ip. Move the group and every client follows.
+# Addresses, not names: chrony resolves a name once at start, and a clock that also depends on
+# DNS answering at that moment is one more thing that can break together with everything else.
+ntp_client_servers: "{{ groups['time_servers'] | map('extract', hostvars, 'node_ip') | list }}"
+
+# A drop-in in chrony's sourcedir, next to whatever the distribution ships. DELIBERATELY ADDED,
+# NOT REPLACING: a distribution that ships authenticated (NTS) sources would be downgraded to
+# plain NTP by replacing them. Adding the local servers to the vote costs nothing, and chrony
+# cross-checks both groups against each other, so a local server that goes wrong is outvoted and
+# shows as 'x' instead of quietly dragging the clock with it.
+#
+# One consequence worth knowing. With authenticated and plain sources side by side, chronyd's
+# default `authselectmode mix` marks the authenticated ones trusted, and a plain source must then
+# lie wholly inside their interval to be selected. A LAN server that is itself a few strata from
+# the reference usually has the larger root distance, so it is watched but not used to steer
+# the clock, and `chronyc sources` prints '?'. That is not a fault: the local servers take over
+# the moment no authenticated source is left. It is why the read-back below checks reach,
+# stratum and offset instead of demanding a selection letter.
+ntp_client_sources_file: /etc/chrony/sources.d/local-ntp.sources
+
+# How long the read-back waits for chronyd to reach the servers after a reload (retries x delay
+# seconds). `iburst` sends a burst of requests and chronyd wants a few samples before it
+# combines a source; on a healthy network the first or second attempt passes.
+ntp_client_verify_retries: 12
+ntp_client_verify_delay: 15
+
+# What the read-back tolerates before it calls a local server broken, in seconds. The selection
+# letter cannot carry this (see above), so the number is checked directly. Generous for a LAN
+# server, and far below anything that would matter to a consumer that stamps whole seconds.
+ntp_client_max_offset: 0.5
+
+# At or above this stratum a local server is serving its own `local stratum` fallback, i.e. it
+# has lost its upstream. Keep it equal to ntp_server_local_stratum; it is a separate variable
+# because the client must be able to check a server whose role variables it does not carry.
+ntp_client_max_stratum: 12

@@ -1,0 +1,22 @@
+# roles/cloudnative_pg: the CloudNativePG operator through helm_release. See the role's README.md.
+
+# One operator replica: it holds a lease, and a second one would only wait for it.
+replicaCount: 1
+
+resources: {{ cloudnative_pg_resources | default({}) | to_json }}
+
+# A PodMonitor for the operator; the dashboard is not created here.
+monitoring:
+  podMonitorEnabled: true
+  grafanaDashboard:
+    create: false
+
+# clusterWide: one operator watches every namespace, so each database needs no operator of its own.
+config:
+  clusterWide: true
+
+{% if artifact_proxy_enabled | bool %}
+# With the artifact proxy enabled the operator image is pulled through a registry mirror.
+image:
+  repository: "{{ artifact_proxy_host }}/{{ artifact_docker_mirrors['ghcr.io'] }}/cloudnative-pg/cloudnative-pg"
+{% endif %}

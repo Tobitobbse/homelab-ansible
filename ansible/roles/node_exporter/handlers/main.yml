@@ -1,0 +1,22 @@
+# roles/node_exporter: node_exporter with textfile collectors for installed packages and failed units. See the role's README.md.
+# In --check the handler runs only if the unit already exists; a host without the exporter cannot be restarted in a dry run.
+- name: Restart node_exporter
+  ansible.builtin.systemd_service:
+    name: node_exporter
+    state: restarted
+    daemon_reload: true
+  when: not ansible_check_mode or _ne_unit_stat.stat.exists
+
+- name: Restart node-exporter-failed-units timer
+  ansible.builtin.systemd_service:
+    name: node-exporter-failed-units.timer
+    state: restarted
+    daemon_reload: true
+  when: not ansible_check_mode
+
+- name: Restart node-exporter-dpkg timer
+  ansible.builtin.systemd_service:
+    name: node-exporter-dpkg.timer
+    state: restarted
+    daemon_reload: true
+  when: not ansible_check_mode

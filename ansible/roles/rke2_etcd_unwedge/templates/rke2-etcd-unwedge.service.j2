@@ -1,0 +1,38 @@
+#jinja2: trim_blocks: True, lstrip_blocks: True
+# roles/rke2_etcd_unwedge: a watchdog that frees etcd when rke2-server hangs on its own log pipe. See the role's README.md.
+[Unit]
+Description=Free etcd from its own log pipe when rke2-server loops
+After=local-fs.target
+
+# A oneshot run by the timer. It needs to read other processes and signal one, nothing else: the capability set and the
+# read-only file system are the sandbox.
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/rke2-etcd-unwedge
+Environment="UNWEDGE_UNIT={{ rke2_etcd_unwedge_unit }}"
+Environment="UNWEDGE_ETCD_COMM={{ rke2_etcd_unwedge_etcd_comm }}"
+Environment="UNWEDGE_RUNTIME_COMM={{ rke2_etcd_unwedge_runtime_comm }}"
+Environment="UNWEDGE_WCHAN_ALLOW={{ rke2_etcd_unwedge_wchan_allow | join(',') }}"
+Environment="UNWEDGE_MIN_RESTARTS={{ rke2_etcd_unwedge_min_restarts }}"
+Environment="UNWEDGE_MIN_ETCD_AGE={{ rke2_etcd_unwedge_min_etcd_age }}"
+Environment="UNWEDGE_CONFIRMATIONS={{ rke2_etcd_unwedge_confirmations }}"
+Environment="UNWEDGE_COOLDOWN={{ rke2_etcd_unwedge_cooldown }}"
+Environment="UNWEDGE_MAX_KILLS_24H={{ rke2_etcd_unwedge_max_kills_24h }}"
+Environment="UNWEDGE_WAIT_AFTER={{ rke2_etcd_unwedge_wait_after }}"
+Environment="UNWEDGE_STATE={{ rke2_etcd_unwedge_state_file }}"
+Environment="UNWEDGE_METRICS={{ rke2_etcd_unwedge_metrics_file }}"
+
+User=root
+StateDirectory=rke2-etcd-unwedge
+# The only writable places: the state directory and the metrics directory.
+ReadWritePaths={{ rke2_etcd_unwedge_state_file | dirname }} {{ rke2_etcd_unwedge_metrics_file | dirname }}
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=true
+CapabilityBoundingSet=CAP_KILL CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+
+TimeoutStartSec={{ (rke2_etcd_unwedge_wait_after | int) + 120 }}

@@ -1,0 +1,14 @@
+# roles/apt_hashicorp: hands the vendor's pin to apt_signing_key.
+---
+
+# All verification lives in apt_signing_key; this file only fills in the vendor's values.
+- name: Check and install the HashiCorp signing key
+  ansible.builtin.import_role:
+    name: apt_signing_key
+  vars:
+    apt_signing_key_url: "{{ hashicorp_apt_key_url }}"
+    apt_signing_key_fingerprint: "{{ hashicorp_apt_key_fingerprint }}"
+    apt_signing_key_dest: "{{ hashicorp_apt_keyring }}"
+    apt_signing_key_dearmor: true
+    apt_signing_key_label: HashiCorp
+    apt_signing_key_pin_location: hashicorp_apt_key_fingerprint in roles/apt_hashicorp/defaults/main.yml

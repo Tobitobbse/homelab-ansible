@@ -1,0 +1,208 @@
+# roles/docker: Docker CE from the vendor's repository, with its data root (and optionally containerd's)
+# on a disk of your choice, read back from the running daemon at the end.
+
+# Needed before the key and repository: CA certificates for https, gnupg for the key check.
+- name: Install Docker prerequisite packages
+  ansible.builtin.apt:
+    name:
+      - ca-certificates
+      - curl
+      - gnupg
+    state: present
+
+- name: Check and install the Docker signing key
+  ansible.builtin.import_tasks: signing_key.yml
+
+# dpkg's name (amd64, arm64) is what a deb822 entry expects. Read-only, so it runs in check mode.
+- name: Read the Debian architecture name
+  ansible.builtin.command: dpkg --print-architecture
+  register: _docker_dpkg_arch
+  check_mode: false
+  changed_when: false
+
+# The key is trusted for this repository only (Signed-By).
+- name: Describe the Docker repository in deb822 form
+  ansible.builtin.copy:
+    dest: /etc/apt/sources.list.d/docker.sources
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      Types: deb
+      URIs: {{ docker_apt_uri }}
+      Suites: {{ ansible_facts['distribution_release'] }}
+      Components: stable
+      Architectures: {{ _docker_dpkg_arch.stdout }}
+      Signed-By: {{ docker_apt_keyring }}
+
+- name: Remove the legacy one-line source file
+  ansible.builtin.file:
+    path: /etc/apt/sources.list.d/docker.list
+    state: absent
+
+- name: Create /etc/docker
+  ansible.builtin.file:
+    path: /etc/docker
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# data-root is always set from docker_data_root (defined in the inventory), merged with the extra
+# options. The file is rewritten whole, so a stray hand edit does not survive.
+- name: Write /etc/docker/daemon.json
+  ansible.builtin.copy:
+    dest: /etc/docker/daemon.json
+    content: "{{ {'data-root': docker_data_root} | combine(docker_daemon_options) | to_nice_json }}\n"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart docker
+
+# Mode 0711: the daemon and root traverse it, nobody else lists it.
+- name: Create Docker data-root directory
+  ansible.builtin.file:
+    path: "{{ docker_data_root }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0711"
+
+# Optional. Docker's own images follow data-root; containerd keeps its store under /var/lib/containerd
+# and needs a bind mount to leave the root disk.
+- name: Bind containerd's store to the data disk
+  when: docker_containerd_root | length > 0
+  block:
+    - name: Read what /var/lib/containerd is right now
+      ansible.builtin.shell: |
+        set -eu
+        if findmnt -rn -o TARGET --mountpoint /var/lib/containerd >/dev/null 2>&1; then
+          echo mounted
+        elif [ -d /var/lib/containerd ] && [ -n "$(ls -A /var/lib/containerd)" ]; then
+          echo occupied
+        else
+          echo empty
+        fi
+      args:
+        executable: /bin/bash
+      register: _containerd_root_state
+      check_mode: false
+      changed_when: false
+
+    # A mount over a non-empty directory hides its content instead of moving it. The data would still
+    # be on the root disk, invisible. Stopping here forces a deliberate move.
+    - name: Refuse to hide existing containerd data under a mount
+      ansible.builtin.assert:
+        that: _containerd_root_state.stdout != 'occupied'
+        fail_msg: >-
+          /var/lib/containerd on {{ inventory_hostname }} already holds data and
+          is not a mount. Mounting {{ docker_containerd_root }} over it would
+          hide those images and snapshots, not move them. Stop docker and
+          containerd and move the content deliberately, or set
+          docker_containerd_root to "" for this host.
+        quiet: true
+
+    - name: Create the containerd directory on the data disk
+      ansible.builtin.file:
+        path: "{{ docker_containerd_root }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0711"
+
+    - name: Create the mount point /var/lib/containerd
+      ansible.builtin.file:
+        path: /var/lib/containerd
+        state: directory
+        owner: root
+        group: root
+        mode: "0711"
+
+    # requires-mounts-for orders the bind mount after the mount of the data disk it points into.
+    - name: Bind-mount it (persistent via /etc/fstab)
+      ansible.posix.mount:
+        path: /var/lib/containerd
+        src: "{{ docker_containerd_root }}"
+        fstype: none
+        opts: "bind,x-systemd.requires-mounts-for={{ docker_containerd_root | dirname }}"
+        state: mounted
+
+# After the repository exists, with a cache refresh.
+- name: Install Docker packages
+  ansible.builtin.apt:
+    name:
+      - docker-ce
+      - docker-ce-cli
+      - containerd.io
+      - docker-buildx-plugin
+      - docker-compose-plugin
+    state: present
+    update_cache: true
+
+- name: Enable and start Docker service
+  ansible.builtin.service:
+    name: docker
+    state: started
+    enabled: true
+
+- name: Create the compose stacks directory, owned root:docker
+  ansible.builtin.file:
+    path: "{{ docker_stacks_dir }}"
+    state: directory
+    owner: root
+    group: docker
+    mode: "0750"
+  when: docker_stacks_dir | length > 0
+
+- name: Add the configured accounts to the docker group
+  ansible.builtin.user:
+    name: "{{ item }}"
+    groups: docker
+    append: true
+  loop: "{{ docker_group_members }}"
+
+# Flush handlers so the read-back below talks to a daemon that already has the new daemon.json.
+- name: Apply a pending Docker restart before reading the daemon
+  ansible.builtin.meta: flush_handlers
+
+# Ask the running daemon, not the file: the file says what was meant, the daemon says what is.
+# A failed read is judged by the assert below; the run does not stop here.
+- name: Read Docker's data root and storage driver from the daemon
+  ansible.builtin.command: "docker info --format {% raw %}'{{.DockerRootDir}}|{{.Driver}}'{% endraw %}"
+  register: _docker_info
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+- name: Read the source of /var/lib/containerd
+  ansible.builtin.command: findmnt -rn -o SOURCE --mountpoint /var/lib/containerd
+  register: _containerd_mount
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  when: docker_containerd_root | length > 0
+
+# Images written to the wrong place fill the wrong disk, so this is checked rather than assumed.
+- name: Fail unless Docker and containerd store where they were told to
+  ansible.builtin.assert:
+    that:
+      - _docker_info.rc == 0
+      - (_docker_info.stdout.split('|') | first) == docker_data_root
+      - docker_containerd_root | length == 0 or _containerd_mount.rc == 0
+    fail_msg: >-
+      {{ inventory_hostname }}: docker info says
+      "{{ _docker_info.stdout | default('') }}{{ _docker_info.stderr | default('') }}"
+      (wanted data root {{ docker_data_root }}){{ '' if docker_containerd_root | length == 0 else
+      ', /var/lib/containerd is ' ~ ('mounted' if _containerd_mount.rc | default(1) == 0 else 'NOT mounted') }}.
+      Images written now would land on the root disk.
+    success_msg: >-
+      {{ inventory_hostname }}: data root {{ _docker_info.stdout.split('|') | first }},
+      storage driver {{ _docker_info.stdout.split('|') | last }}{{ '' if docker_containerd_root | length == 0 else
+      ', /var/lib/containerd from ' ~ _containerd_mount.stdout }}.
+  when: not ansible_check_mode
+
+# In a dry run the daemon may not exist yet, so the result is shown, not enforced.
+- name: Report Docker's storage in check mode instead of asserting
+  ansible.builtin.debug:
+    msg: "Check mode — docker info: {{ _docker_info.stdout | default('') or 'not installed yet' }}"
+  when: ansible_check_mode

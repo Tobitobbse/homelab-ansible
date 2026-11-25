@@ -1,0 +1,23 @@
+# roles/common: base setup of an Ubuntu VM: disk growth, a data disk found by its stable id, sshd hardening with guards. See the role's README.md.
+---
+
+- name: Create the drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/systemd-networkd-wait-online.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# A VM with a second, unused interface would wait for the full timeout at every boot. --any returns as soon as one link is up. The empty ExecStart= clears the unit's own command first, as a drop-in needs.
+- name: Make systemd-networkd-wait-online wait for any link, not every netplan interface
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/systemd-networkd-wait-online.service.d/20-any.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Service]
+      ExecStart=
+      ExecStart=/usr/lib/systemd/systemd-networkd-wait-online --any
+  notify: Reset systemd-networkd-wait-online

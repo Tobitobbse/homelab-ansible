@@ -1,0 +1,16 @@
+#jinja2: trim_blocks: True, lstrip_blocks: True
+# roles/rke2_common: node prerequisites for RKE2 and Longhorn, with kubelet thresholds checked before they are written. See the role's README.md.
+# One mirror entry per upstream registry, all served by the same caching proxy.
+mirrors:
+{% for upstream, repo in artifact_docker_mirrors.items() %}
+  "{{ upstream }}":
+    endpoint:
+      - "{{ artifact_proxy_url }}/api/docker/{{ repo }}/v2"
+{% endfor %}
+{% if artifact_proxy_reader_enabled | bool %}
+configs:
+  "{{ artifact_proxy_host }}":
+    auth:
+      username: "{{ proxy_reader_nodes }}"
+      password: "{{ artifact_proxy_readers[proxy_reader_nodes] }}"
+{% endif %}

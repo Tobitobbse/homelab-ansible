@@ -1,0 +1,30 @@
+# Build an RKE2 cluster: the first server bootstraps, further servers and the agents join one at a
+# time (several etcd members joining at once can cost the quorum for a moment).
+#   ansible-playbook playbooks/rke2.yml --check --diff     # preview
+#   ansible-playbook playbooks/rke2.yml
+- name: Tools on the control node
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  roles:
+    - k8s_tools
+
+- name: First server creates the cluster
+  hosts: "rke2_servers[0]"
+  become: true
+  roles:
+    - rke2_server
+
+- name: Further servers join, one at a time
+  hosts: "rke2_servers[1:]"
+  become: true
+  serial: 1
+  roles:
+    - rke2_server
+
+- name: Agents join, one at a time
+  hosts: rke2_agents
+  become: true
+  serial: 1
+  roles:
+    - rke2_agent

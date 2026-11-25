@@ -1,0 +1,122 @@
+# roles/log_volume: reach the old /var/log that the new mount hides, through a bind mount of the root
+# filesystem, and prove it is the old one and at rest.
+---
+# The cleanup in hidden_close.yml lets go of the mount only if this run made it.
+- name: Remember that the bind mount is not made yet
+  ansible.builtin.set_fact:
+    _lv_bind_ours: false
+
+- name: Make the scratch directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ log_volume_owner }}"
+    group: "{{ log_volume_group }}"
+    mode: "0700"
+  loop:
+    - "{{ log_volume_scratch_dir }}"
+    - "{{ log_volume_scratch_dir }}/root"
+
+# The helper scripts are copied to a root-only directory on a tmpfs and run with python3 -I, so a
+# file an ordinary account could alter is never executed with root's rights.
+- name: Put the digest tool where only root can change it
+  ansible.builtin.copy:
+    src: tree_digest.py
+    dest: "{{ log_volume_scratch_dir }}/tree_digest.py"
+    owner: "{{ log_volume_owner }}"
+    group: "{{ log_volume_group }}"
+    mode: "0700"
+
+- name: Put the holder scan where only root can change it
+  ansible.builtin.copy:
+    src: hidden_holders.py
+    dest: "{{ log_volume_scratch_dir }}/hidden_holders.py"
+    owner: "{{ log_volume_owner }}"
+    group: "{{ log_volume_group }}"
+    mode: "0700"
+
+# A leftover mount would make the following paths point somewhere else. Stop and say so.
+- name: Make sure nothing is mounted on the scratch root from an earlier run
+  ansible.builtin.command:
+    argv: [findmnt, --noheadings, --output, SOURCE, --mountpoint, "{{ log_volume_scratch_dir }}/root"]
+  register: _lv_root_mnt
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Stop when the scratch root is already a mount point (let go of it first)
+  ansible.builtin.fail:
+    msg: >-
+      {{ log_volume_scratch_dir }}/root is already a mount point ({{ _lv_root_mnt.stdout | default('') | trim }}).
+      A crashed earlier run left it; `umount {{ log_volume_scratch_dir }}/root`, or reboot (it is on /run). Nothing was read or changed.
+  when: _lv_root_mnt.rc | default(-1) == 0
+
+# A bind mount of / does not carry the mounts stacked on top of it, so the directory the new volume
+# hides is visible below it again.
+- name: Show the root filesystem without the mounts above it
+  ansible.builtin.command:
+    argv: [mount, --bind, /, "{{ log_volume_scratch_dir }}/root"]
+
+- name: Remember that the bind mount is this run's
+  ansible.builtin.set_fact:
+    _lv_bind_ours: true
+    _lv_hidden: "{{ log_volume_scratch_dir }}/root{{ log_volume_path }}"
+
+# Three stat calls: the hidden directory must be on the root filesystem's device and the live one
+# on another. This is the proof that the path being worked on is the old directory and not the volume.
+- name: Read the device numbers of the root, the hidden directory and the live directory
+  ansible.builtin.command:
+    argv: [stat, --format, "%d", "{{ item }}"]
+  register: _lv_devs
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  loop:
+    - /
+    - "{{ _lv_hidden }}"
+    - "{{ log_volume_path }}"
+
+# Without this a bind mount that failed silently would turn the archive or the delete against the live logs.
+- name: Assert the hidden directory is the root filesystem's and the live one is not
+  ansible.builtin.assert:
+    that:
+      - _lv_devs.results | map(attribute='rc') | list == [0, 0, 0]
+      - _lv_devs.results | map(attribute='stdout') | map('trim') | select('match', '^[0-9]+$') | list | length == 3
+      - _lv_devs.results[0].stdout | trim == _lv_devs.results[1].stdout | trim
+      - _lv_devs.results[0].stdout | trim != _lv_devs.results[2].stdout | trim
+    quiet: true
+    fail_msg: >-
+      {{ inventory_hostname }}: the device numbers do not say what they must - / {{ _lv_devs.results[0].stdout | default('?') | trim }},
+      hidden {{ log_volume_path }} {{ _lv_devs.results[1].stdout | default('?') | trim }}, live {{ log_volume_path }}
+      {{ _lv_devs.results[2].stdout | default('?') | trim }} (rc {{ _lv_devs.results | map(attribute='rc') | list }}).
+      The hidden directory must be on the same device as / and the live one on another. Nothing was read from or
+      changed in the hidden directory.
+
+# A process that opened its log before the volume was mounted keeps writing into the old directory.
+# The scan compares device and inode of every open file with the tree.
+- name: Ask which processes hold a file of the hidden directory open
+  ansible.builtin.command:
+    argv: [python3, -I, "{{ log_volume_scratch_dir }}/hidden_holders.py", "{{ _lv_hidden }}", --proc, "{{ log_volume_proc_dir }}"]
+  register: _lv_holders
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+# Also stops when the scan itself did not finish (it must end with its own summary line), because a
+# scan that could not look proves nothing.
+- name: Stop when a process still holds a file of the hidden directory (or the scan could not look)
+  ansible.builtin.assert:
+    that:
+      - _lv_holders.rc == 0
+      - _lv_holders.stdout_lines | default([]) | length >= 1
+      - _lv_holders.stdout_lines | last is match('^scanned [0-9]+ processes, [0-9]+ holders$')
+      - _lv_holders.stdout_lines | select('match', '^holder ') | list | length == 0
+    quiet: true
+    fail_msg: >-
+      {{ inventory_hostname }}: the hidden old {{ log_volume_path }} ({{ _lv_hidden }}) is not at rest, or the
+      scan could not look. Holders: {{ _lv_holders.stdout_lines | default([]) | select('match', '^holder ') | list | join(' | ') }}
+      (scan rc {{ _lv_holders.rc }}, {{ _lv_holders.stderr | default('') | trim | truncate(160) }}
+      {{ _lv_holders.stdout_lines | default([]) | last | default('') }}).
+      Such a process opened its file before the volume was mounted and keeps writing into the root
+      filesystem's copy. Restart it (systemctl restart <unit>; auditd: service auditd restart) so it reopens
+      the files on the mounted volume, then run this phase again. Nothing was archived or deleted.

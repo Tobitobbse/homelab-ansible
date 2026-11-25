@@ -1,0 +1,9 @@
+# playbooks/tang.yml: the Tang server.
+---
+
+- name: Tang servers
+  hosts: unlock_servers
+  gather_facts: false
+  become: true
+  roles:
+    - tang

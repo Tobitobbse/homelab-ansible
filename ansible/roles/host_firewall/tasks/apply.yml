@@ -1,0 +1,82 @@
+# roles/host_firewall: an nftables input allowlist that cannot lock out the SSH session applying it. See the role's README.md.
+---
+
+- name: Load the ruleset behind a rollback timer
+  block:
+    # failed_when: false: the very first run has no ruleset yet; the rollback script then removes the table instead of restoring one.
+    - name: Keep the ruleset in force as the rollback target
+      ansible.builtin.copy:
+        src: /etc/host-firewall/ruleset.nft
+        dest: /etc/host-firewall/ruleset.nft.previous
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0640"
+      failed_when: false
+
+    - name: Clear a rollback timer left over from an earlier run
+      ansible.builtin.command: systemctl stop host-firewall-rollback.timer host-firewall-rollback.service
+      changed_when: false
+      failed_when: false
+
+    - name: Forget a failed rollback unit of an earlier run
+      ansible.builtin.command: systemctl reset-failed host-firewall-rollback.service host-firewall-rollback.timer
+      changed_when: false
+      failed_when: false
+
+    # A transient systemd timer runs the rollback script after the grace period. It lives outside the SSH session, so it fires even when the session is gone.
+    - name: Arm the rollback timer
+      ansible.builtin.command: >-
+        systemd-run --unit=host-firewall-rollback
+        --on-active={{ host_firewall_rollback_seconds }}
+        --description="roll back roles/host_firewall unless a new SSH connection confirms the change"
+        /usr/local/sbin/host-firewall-rollback
+      changed_when: true
+
+    # The ruleset file is the one the unit loads, at boot as well as now.
+    - name: Put the candidate in force
+      ansible.builtin.copy:
+        src: /etc/host-firewall/ruleset.nft.candidate
+        dest: /etc/host-firewall/ruleset.nft
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0640"
+
+    - name: Load the ruleset
+      ansible.builtin.systemd_service:
+        name: host-firewall.service
+        state: reloaded
+        daemon_reload: true
+
+    # An established connection is allowed by the ct state rule and proves nothing. Only a NEW connection goes through the allowlist.
+    - name: Drop the SSH connection, so the next task must open a new one
+      ansible.builtin.meta: reset_connection
+
+    # If this times out, the rescue section reports and the timer restores the previous ruleset by itself.
+    - name: Prove that a new SSH connection gets through the new ruleset
+      ansible.builtin.wait_for_connection:
+        timeout: 60
+        sleep: 3
+
+    # Only reached when the new connection worked.
+    - name: Disarm the rollback timer
+      ansible.builtin.command: systemctl stop host-firewall-rollback.timer
+      changed_when: false
+
+    # Enabled last, after the proof. A ruleset that was never confirmed does not survive a reboot.
+    - name: Load the ruleset at every boot from now on
+      ansible.builtin.systemd_service:
+        name: host-firewall.service
+        enabled: true
+
+  rescue:
+    # The failure message says what the timer will do and when, because the operator's next move (waiting, not re-running) matters.
+    - name: Say what happens now, instead of a bare timeout
+      ansible.builtin.fail:
+        msg: >-
+          {{ inventory_hostname }}: "{{ ansible_failed_task.name | default('?') }}"
+          failed ({{ ansible_failed_result.msg | default('no message') }}).
+          If the rollback timer was armed before that, it puts back the previous
+          ruleset {{ host_firewall_rollback_seconds }} s after arming.
+          {{ host_firewall_failure_advice if (host_firewall_failure_advice | length > 0) else "Do NOT run the playbook again before that. Then run it with --check, and read `journalctl -k | grep 'host_firewall drop'` on the host (Proxmox console) to see which packets the new rules dropped." }}

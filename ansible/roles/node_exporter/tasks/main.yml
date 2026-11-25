@@ -1,0 +1,218 @@
+# roles/node_exporter: node_exporter with textfile collectors for installed packages and failed units. See the role's README.md.
+
+# An unprivileged system account without a shell or home: the exporter reads metrics, it needs no privilege.
+- name: Create the node_exporter system user
+  ansible.builtin.user:
+    name: node_exporter
+    system: true
+    shell: /usr/sbin/nologin
+    create_home: false
+    state: present
+
+# A version without a pinned checksum would be downloaded unverified, so the role stops first.
+- name: Refuse a node_exporter version whose checksum is not pinned
+  ansible.builtin.assert:
+    that: node_exporter_version in node_exporter_sha256sums
+    fail_msg: >-
+      node_exporter_version {{ node_exporter_version }} has no entry in
+      node_exporter_sha256sums (defaults/main.yml). Add the linux-amd64 line of
+      that release's sha256sums.txt, copied from the official release page, in
+      the same commit as the version.
+    quiet: true
+
+# A marker file next to the binary, because the binary itself prints its version only by running it.
+- name: Read which node_exporter version is installed
+  ansible.builtin.slurp:
+    src: /usr/local/bin/.node_exporter.version
+  register: _ne_installed
+  failed_when: false
+  check_mode: false
+
+- name: Decide whether node_exporter needs installing
+  ansible.builtin.set_fact:
+    _ne_install: "{{ (_ne_installed.content | default('') | b64decode | trim) != node_exporter_version }}"
+
+# get_url verifies the sha256, so a corrupted or replaced download never reaches the unpack.
+- name: Download the node_exporter archive
+  when: _ne_install | bool
+  ansible.builtin.get_url:
+    url: "{{ artifact_base_github }}/prometheus/node_exporter/releases/download/v{{ node_exporter_version }}/node_exporter-{{ node_exporter_version }}.linux-amd64.tar.gz"
+    dest: "/tmp/node_exporter-{{ node_exporter_version }}.tar.gz"
+    checksum: "sha256:{{ node_exporter_sha256sums[node_exporter_version] }}"
+    mode: "0644"
+
+# Only the binary is extracted. Not in --check: a dry run neither downloads nor unpacks.
+- name: Unpack node_exporter
+  when:
+    - _ne_install | bool
+    - not ansible_check_mode
+  ansible.builtin.unarchive:
+    src: "/tmp/node_exporter-{{ node_exporter_version }}.tar.gz"
+    dest: /usr/local/bin
+    remote_src: true
+    extra_opts:
+      - --strip-components=1
+      - --wildcards
+      - "*/node_exporter"
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Restart node_exporter
+
+- name: Say that the dry run did not unpack
+  ansible.builtin.debug:
+    msg: >-
+      --check: node_exporter {{ node_exporter_version }} would be downloaded and
+      unpacked to /usr/local/bin here; the dry run does neither, so the checks
+      that need a running exporter are skipped on a host that has none.
+  when:
+    - _ne_install | bool
+    - ansible_check_mode
+
+- name: Record which version is installed
+  ansible.builtin.copy:
+    dest: /usr/local/bin/.node_exporter.version
+    content: "{{ node_exporter_version }}\n"
+    owner: root
+    group: root
+    mode: "0644"
+
+# Read-only; runs in --check so the directory task below can tell whether the group would exist.
+- name: Read whether the shared textfile group already exists here
+  ansible.builtin.getent:
+    database: group
+    key: "{{ node_exporter_textfile_group }}"
+    fail_key: false
+  check_mode: false
+  changed_when: false
+  when: "'textfile' in node_exporter_collectors_enable"
+
+- name: Create the shared group for non-root textfile writers
+  ansible.builtin.group:
+    name: "{{ node_exporter_textfile_group }}"
+    system: true
+    state: present
+  when: "'textfile' in node_exporter_collectors_enable"
+
+# Group-writable with the setgid bit (2775): collectors that run as other accounts can write their files there, and the files inherit the group node_exporter reads.
+- name: Create the textfile collector directory
+  ansible.builtin.file:
+    path: "{{ node_exporter_textfile_dir }}"
+    state: directory
+    owner: root
+    group: "{{ node_exporter_textfile_group if (not ansible_check_mode or (ansible_facts.getent_group | default({})).get(node_exporter_textfile_group) is not none) else omit }}"
+    mode: "2775"
+  when: "'textfile' in node_exporter_collectors_enable"
+
+- name: Say that the dry run left the group alone
+  ansible.builtin.debug:
+    msg: >-
+      --check: group {{ node_exporter_textfile_group }} does not exist on
+      {{ inventory_hostname }} yet, so {{ node_exporter_textfile_dir }} keeps
+      its current group here. A real run creates the group first and then sets
+      it, together with mode 2775.
+  when:
+    - "'textfile' in node_exporter_collectors_enable"
+    - ansible_check_mode
+    - (ansible_facts.getent_group | default({})).get(node_exporter_textfile_group) is none
+
+# Needed by the handler and by the checks below in --check.
+- name: Read whether the node_exporter unit already exists
+  ansible.builtin.stat:
+    path: /etc/systemd/system/node_exporter.service
+  register: _ne_unit_stat
+  check_mode: false
+
+- name: Install the systemd unit
+  ansible.builtin.template:
+    src: node_exporter.service.j2
+    dest: /etc/systemd/system/node_exporter.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart node_exporter
+
+- name: Enable and start node_exporter
+  ansible.builtin.systemd_service:
+    name: node_exporter
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: not ansible_check_mode or _ne_unit_stat.stat.exists
+
+- name: Apply a pending restart before verifying
+  ansible.builtin.meta: flush_handlers
+
+# Retries: the exporter needs a moment after a restart.
+- name: Check that the metrics endpoint answers
+  ansible.builtin.uri:
+    url: "http://{{ node_exporter_listen_address | default('127.0.0.1', true) }}:{{ node_exporter_port }}/metrics"
+    return_content: false
+  register: _ne_check
+  retries: 6
+  delay: 5
+  until: _ne_check.status == 200
+  when: not ansible_check_mode or _ne_unit_stat.stat.exists
+
+- name: Read the metrics the switches above are supposed to produce
+  ansible.builtin.uri:
+    url: "http://{{ node_exporter_listen_address | default('127.0.0.1', true) }}:{{ node_exporter_port }}/metrics"
+    return_content: true
+  register: _ne_metrics
+  changed_when: false
+  when: not ansible_check_mode
+
+# A switch on the command line is not proof. The metric must be in the output, otherwise an alert on it would read empty and never fire.
+- name: Check that the systemd restart counter really arrived
+  ansible.builtin.assert:
+    that: "'node_systemd_service_restart_total' in _ne_metrics.content"
+    fail_msg: >-
+      node_exporter answers on :{{ node_exporter_port }} but exports no
+      node_systemd_service_restart_total. Either
+      --collector.systemd.enable-restarts-metrics is not on the command line
+      (`grep enable-restarts /etc/systemd/system/node_exporter.service`) or this
+      node_exporter release renamed it — check
+      `node_exporter --help | grep restarts`. Until it is there, a unit can
+      restart a thousand times without Prometheus holding a single number about
+      it, which is how such a failure stays invisible.
+    success_msg: "node_systemd_service_restart_total is being exported"
+  when:
+    - not ansible_check_mode
+    - "'systemd' in node_exporter_collectors_enable"
+    - node_exporter_systemd_restarts_metrics | bool
+
+# node_textfile_scrape_error exists exactly when the textfile collector is reading its directory.
+- name: Check that the textfile collector really arrived
+  ansible.builtin.assert:
+    that: "'node_textfile_scrape_error' in _ne_metrics.content"
+    fail_msg: >-
+      node_exporter exports no node_textfile_scrape_error, so
+      --collector.textfile.directory={{ node_exporter_textfile_dir }} did not
+      take effect. every textfile collector would then write its report into a
+      directory nothing reads, and nothing would say so.
+    success_msg: "the textfile collector is reading {{ node_exporter_textfile_dir }}"
+  when:
+    - not ansible_check_mode
+    - "'textfile' in node_exporter_collectors_enable"
+
+- name: Say what the dry run could not check
+  ansible.builtin.debug:
+    msg: >-
+      --check: the unit file was not written, so node_exporter still runs with
+      its old flags and was not asked for node_systemd_service_restart_total or
+      node_textfile_scrape_error. The diff above is the whole change; a real run
+      restarts the exporter and refuses to finish if either series is missing.
+  when: ansible_check_mode
+
+# The collectors are tasks of their own, so each can be switched off.
+- name: Names of failed systemd units
+  ansible.builtin.include_tasks: failed_units.yml
+  when:
+    - node_exporter_failed_units_enabled | bool
+    - "'textfile' in node_exporter_collectors_enable"
+
+- name: Installed packages for a vulnerability check
+  ansible.builtin.include_tasks: dpkg.yml
+  when:
+    - node_exporter_dpkg_enabled | bool
+    - ansible_facts['os_family'] == 'Debian'

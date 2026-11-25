@@ -1,0 +1,5 @@
+# tangd.socket drop-in, managed by Ansible (roles/tang).
+[Socket]
+# An empty ListenStream= clears the port of the shipped unit; the next line sets ours.
+ListenStream=
+ListenStream={{ tang_port }}

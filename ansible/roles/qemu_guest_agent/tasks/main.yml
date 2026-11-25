@@ -1,0 +1,107 @@
+# roles/qemu_guest_agent: the QEMU guest agent a hypervisor needs for clean shutdowns and file-system freeze. See the role's README.md.
+
+# The agent talks to the hypervisor over a virtio serial port that exists only when the VM option is on.
+- name: Look for the guest agent's virtio port
+  ansible.builtin.stat:
+    path: "{{ qemu_guest_agent_port }}"
+  register: _qga_port
+
+# Installing the package without the port gives a service that starts and does nothing.
+- name: Refuse to install an agent that nobody would talk to
+  ansible.builtin.assert:
+    that: _qga_port.stat.exists
+    fail_msg: >-
+      {{ qemu_guest_agent_port }} does not exist on
+      {{ inventory_hostname }}: the VM's guest agent option is off, so
+      qemu-guest-agent would run with no channel to the hypervisor. Switch the
+      option on first (Proxmox: VM → Options → QEMU Guest Agent, or the agent setting
+      of your provisioning tool) — it takes effect after a full stop and start
+      of the VM, not a reboot from inside.
+    quiet: true
+
+- name: Install qemu-guest-agent
+  ansible.builtin.apt:
+    name: qemu-guest-agent
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  register: _qga_pkg
+
+- name: Start qemu-guest-agent
+  ansible.builtin.systemd:
+    name: qemu-guest-agent
+    state: started
+  when: not (ansible_check_mode and _qga_pkg is changed)
+
+- name: Report what the dry run cannot check
+  ansible.builtin.debug:
+    msg: >-
+      Dry run: qemu-guest-agent is not installed yet, so its service cannot be
+      started or read back. The real run installs it, starts it and asks the
+      hypervisor whether it answers.
+  when: ansible_check_mode and _qga_pkg is changed
+
+# Reads state instead of trusting the start task.
+- name: Read back whether the agent runs
+  ansible.builtin.command: systemctl is-active qemu-guest-agent
+  register: _qga_active
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+- name: Fail loudly if the agent is not running
+  ansible.builtin.assert:
+    that: _qga_active.stdout == 'active'
+    fail_msg: >-
+      qemu-guest-agent on {{ inventory_hostname }} is "{{ _qga_active.stdout }}"
+      after the start. `journalctl -u qemu-guest-agent -b` names the reason —
+      usually a missing or busy virtio port.
+    quiet: true
+  when: not (ansible_check_mode and _qga_pkg is changed)
+
+# Optional end-to-end check, delegated to a hypervisor node: set `qemu_guest_agent_vmid` to enable it.
+- name: Ask the hypervisor whether the agent answers
+  when:
+    - qemu_guest_agent_vmid | string | length > 0
+    - not (ansible_check_mode and _qga_pkg is changed)
+  become: false
+  delegate_to: "{{ qemu_guest_agent_pve_host }}"
+  block:
+    - name: Find the node that owns the VM
+      ansible.builtin.command: pvesh get /cluster/resources --type vm --output-format json
+      register: _qga_resources
+      check_mode: false
+      changed_when: false
+
+    # Zero or several matches both stop the run: pinging the wrong guest would prove nothing.
+    - name: Refuse to guess when the VMID is not in the cluster
+      ansible.builtin.assert:
+        that: _qga_owner | length == 1
+        fail_msg: >-
+          qemu_guest_agent_vmid {{ qemu_guest_agent_vmid }} matches
+          {{ _qga_owner | length }} guests in the cluster, not one. Check the
+          value in group_vars against `qm list` on the nodes.
+        quiet: true
+      vars:
+        _qga_owner: "{{ _qga_resources.stdout | from_json | selectattr('vmid', 'equalto', qemu_guest_agent_vmid | int) | list }}"
+
+    - name: Ping the agent through the Proxmox API
+      ansible.builtin.command: >-
+        pvesh create /nodes/{{ _qga_node }}/qemu/{{ qemu_guest_agent_vmid }}/agent/ping
+      vars:
+        _qga_node: "{{ (_qga_resources.stdout | from_json | selectattr('vmid', 'equalto', qemu_guest_agent_vmid | int) | first).node }}"
+      register: _qga_ping
+      check_mode: false
+      changed_when: false
+      failed_when: false
+
+    - name: Fail loudly if Proxmox gets no answer
+      ansible.builtin.assert:
+        that: _qga_ping.rc == 0
+        fail_msg: >-
+          The agent runs inside {{ inventory_hostname }}, but Proxmox gets no
+          answer from VM {{ qemu_guest_agent_vmid }}:
+          {{ (_qga_ping.stderr | default('') | trim)[:300] }}. A port added to
+          a running VM appears only after a full stop and start; until the
+          ping answers, backup freeze and `qm shutdown` cannot use the agent.
+        success_msg: "Proxmox reaches the guest agent of VM {{ qemu_guest_agent_vmid }}."

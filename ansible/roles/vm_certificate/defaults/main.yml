@@ -1,0 +1,61 @@
+# roles/vm_certificate: a certificate from the cluster CA for a daemon outside the cluster. See the role's README.md.
+
+# The primary name on the certificate. Required: the role refuses to run without it rather than
+# issuing something for "".
+vm_certificate_name: ""
+
+# Extra names and addresses on the same certificate.
+# IP addresses are not decoration: a client that connects to an address verifies the certificate
+# against THAT, and a certificate holding only DNS names fails with "certificate is valid for
+# <name>, not <address>". Anything that is reached by address (a Prometheus scrape, for example)
+# needs the address in vm_certificate_ip_addresses.
+vm_certificate_extra_names: []
+vm_certificate_ip_addresses: []
+
+# Optional, empty by default (empty renders exactly the plain Certificate).
+# common_name  a subject CN. The names that count are the SANs above; a CN is for clients that
+#              still display or check the subject.
+# usages       cert-manager key usages. Unset, cert-manager issues "digital signature, key
+#              encipherment" and no extended key usage. Some TLS stacks reject a server
+#              certificate without "server auth"; set it for those clients.
+vm_certificate_common_name: ""
+vm_certificate_usages: []
+
+# Who signs. The default is the cluster's CA. A caller that must not be trusted wherever that CA
+# is trusted names an issuer of its own; for a namespaced Issuer, vm_certificate_namespace must
+# be that Issuer's namespace and the kind is Issuer.
+vm_certificate_issuer_name: lab-ca
+vm_certificate_issuer_kind: ClusterIssuer
+
+# Its own namespace, not cert-manager's: these are not cert-manager's own certificates, and a
+# separate namespace makes "what has a certificate but no Ingress" a single kubectl call.
+vm_certificate_namespace: "vm-certificates"
+
+# Whether the rendered file also creates that namespace. Turn it off where another bundle owns
+# it: a client-side apply of a bare Namespace strips the labels that bundle set.
+vm_certificate_create_namespace: true
+
+# cert-manager's default lifetime. Your ingress controller notices a renewed secret by itself;
+# these have to be COPIED onto a machine by a playbook run, so the renewal window must be longer
+# than the time between two runs.
+vm_certificate_duration: "2160h"
+vm_certificate_renew_before: "720h"
+
+# What to write, and where, on the host this role runs on. Each entry:
+#   dest      absolute path
+#   content   cert      the certificate alone
+#             key       the private key alone
+#             combined  certificate then key in one file (what HAProxy's `crt` expects)
+#             ca        the issuing CA, for clients that must trust it
+#   owner/group/mode    optional; the defaults suit a private key
+# Example:
+#   - { dest: /etc/haproxy/certs/stats.pem, content: combined, group: haproxy }
+vm_certificate_files: []
+
+# Run once, and only if a file actually changed. Empty means nothing to reload.
+vm_certificate_reload_command: ""
+
+# Where the kubectl calls happen: the first host of the control group. The cluster is reached
+# from the control node, never from the target host: the target must not need a kubeconfig, and
+# certainly not cluster-admin.
+vm_certificate_control_host: "{{ groups['control'] | first }}"

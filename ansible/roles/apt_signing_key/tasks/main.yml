@@ -1,0 +1,146 @@
+# roles/apt_signing_key: fetch a vendor key into a private directory, compare the fingerprints it
+# contains with the pin, and install it only when they are exactly equal.
+---
+
+# Input check before anything is fetched. The pin must look like what gpg prints; a source must be
+# https (or a plain path on the control node), because the key's integrity is what is being decided.
+- name: Refuse to run with a pin gpg could never print
+  ansible.builtin.assert:
+    that:
+      - apt_signing_key_fingerprint is match('^[0-9A-F]{40}$')
+      - (apt_signing_key_url | length > 0) != (apt_signing_key_src | length > 0)
+      - apt_signing_key_url | length == 0 or apt_signing_key_url is match('^https://')
+      - apt_signing_key_src | length == 0 or not apt_signing_key_src is match('^[a-zA-Z][a-zA-Z0-9+.-]*://')
+      - apt_signing_key_dest | length > 0
+    fail_msg: >-
+      roles/apt_signing_key needs apt_signing_key_dest, a full 40-digit
+      fingerprint in capitals (got "{{ apt_signing_key_fingerprint }}") and
+      EXACTLY ONE of apt_signing_key_url (https, fetched on the managed host)
+      or apt_signing_key_src (a path on the control node, for a key vendored in
+      this repository). A short key ID or a lower-case fingerprint would never
+      equal what gpg prints, and the gate below would refuse every key —
+      including the right one. A url must be https: get_url reads a file:// url
+      on the TARGET, which is almost never what the caller meant, and http://
+      would hand the key's integrity to the network. _src
+      is the mirror of that: it is read with `copy` on the CONTROL node, so a
+      URL in it is as wrong as a path in _url.
+    quiet: true
+
+# One block, so the working directory is removed by `always` however the checks end.
+- name: Check and install the {{ apt_signing_key_label }} signing key
+  block:
+    # A fresh mode-0700 directory from tempfile: no fixed file name another process could pre-create.
+    # check_mode is off because the later read-only steps need the directory to exist in a dry run too.
+    - name: Create a private working directory for the {{ apt_signing_key_label }} key check
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: .apt-signing-key
+      register: _apt_signing_key_tmp
+      check_mode: false
+      changed_when: false
+
+    - name: Place the {{ apt_signing_key_label }} signing key from the control node
+      ansible.builtin.copy:
+        src: "{{ apt_signing_key_src }}"
+        dest: "{{ _apt_signing_key_tmp.path }}/key.asc"
+        mode: "0644"
+      check_mode: false
+      changed_when: false
+      when: apt_signing_key_src | length > 0
+
+    - name: Fetch the {{ apt_signing_key_label }} signing key
+      ansible.builtin.get_url:
+        url: "{{ apt_signing_key_url }}"
+        dest: "{{ _apt_signing_key_tmp.path }}/key.asc"
+        mode: "0644"
+      check_mode: false
+      changed_when: false
+      when: apt_signing_key_url | length > 0
+
+    # Parse with gpg in a throw-away GNUPGHOME and keep only the fingerprint of each *primary* key
+    # (the awk drops subkeys). A file carrying a second key then shows up as a second line. The run does
+    # not trust gpg's exit code alone: the next task judges both the code and the output.
+    - name: Read the primary-key fingerprints out of the downloaded file
+      ansible.builtin.shell:
+        cmd: >-
+          set -o pipefail;
+          gpg --batch --show-keys --with-colons {{ _apt_signing_key_tmp.path }}/key.asc
+          | awk -F: '$1=="pub"{p=1; next} $1=="sub"{p=0; next} $1=="fpr" && p {print $10; p=0}'
+        executable: /bin/bash
+      environment:
+        GNUPGHOME: "{{ _apt_signing_key_tmp.path }}"
+      register: _apt_signing_key_fprs
+      check_mode: false
+      changed_when: false
+      failed_when: false
+
+    # The gate: the list of primary fingerprints must equal [pin]. Fewer, more or different all fail.
+    # An extra key beside the right one is the case this check exists for. The message says what to do
+    # instead of editing the pin: confirm a rotated key from a second source first.
+    - name: Refuse any key file that is not exactly the approved {{ apt_signing_key_label }} key
+      ansible.builtin.assert:
+        that:
+          - _apt_signing_key_fprs.rc == 0
+          - _apt_signing_key_fprs.stdout_lines == [apt_signing_key_fingerprint]
+        fail_msg: >-
+          The file from {{ apt_signing_key_origin }} does not consist of
+          exactly the approved primary key {{ apt_signing_key_fingerprint }}.
+          It contains: {{ _apt_signing_key_fprs.stdout_lines | join(', ') | default('no key at all', true) }}
+          ({{ _apt_signing_key_fprs.stdout_lines | length }} primary key(s); gpg
+          exit code {{ _apt_signing_key_fprs.rc }}{{ (', gpg said: ' ~ (_apt_signing_key_fprs.stderr_lines
+          | reject('search', 'keybox|trustdb') | join(' '))) if _apt_signing_key_fprs.rc != 0 else '' }}).
+          If the approved key is there together with another one, something is
+          serving an extra key — that is the case this check exists for. If
+          there is no key at all, the URL answered with something that is not
+          a key. Do NOT copy a new value into the pin to make this go away. If
+          {{ apt_signing_key_label }} rotated its key, confirm the new
+          fingerprint from a source that is not the same server (a keyserver
+          by full fingerprint, the vendor's own announcement) and then update
+          {{ apt_signing_key_pin_location }} with the date and how it was
+          checked.
+        success_msg: >-
+          Key file contains exactly the approved {{ apt_signing_key_label }}
+          key {{ apt_signing_key_fingerprint }}.
+
+    # Only after the gate passed, and still inside the private directory.
+    - name: Convert the {{ apt_signing_key_label }} key to a binary keyring
+      ansible.builtin.command:
+        cmd: >-
+          gpg --batch --yes --dearmor
+          -o {{ _apt_signing_key_tmp.path }}/keyring.gpg
+          {{ _apt_signing_key_tmp.path }}/key.asc
+      environment:
+        GNUPGHOME: "{{ _apt_signing_key_tmp.path }}"
+      check_mode: false
+      changed_when: false
+      when: apt_signing_key_dearmor | bool
+
+    # Runs in check mode too, so a dry run shows a missing directory as a change.
+    - name: Create the keyring directory for {{ apt_signing_key_dest }}
+      ansible.builtin.file:
+        path: "{{ apt_signing_key_dest | dirname }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    # remote_src: the file that was checked is the file that is installed. Fetching again here would let
+    # a different answer slip in between check and install.
+    - name: Install the verified {{ apt_signing_key_label }} keyring
+      ansible.builtin.copy:
+        src: "{{ _apt_signing_key_tmp.path }}/{{ 'keyring.gpg' if apt_signing_key_dearmor | bool else 'key.asc' }}"
+        dest: "{{ apt_signing_key_dest }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0644"
+
+  # Cleanup runs on success and on failure.
+  always:
+    - name: Remove the working directory of the {{ apt_signing_key_label }} key check
+      ansible.builtin.file:
+        path: "{{ _apt_signing_key_tmp.path }}"
+        state: absent
+      check_mode: false
+      changed_when: false
+      when: _apt_signing_key_tmp.path is defined

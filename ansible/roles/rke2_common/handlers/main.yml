@@ -1,0 +1,17 @@
+# roles/rke2_common: node prerequisites for RKE2 and Longhorn, with kubelet thresholds checked before they are written. See the role's README.md.
+# Listens on the same topic as the restart: in a dry run on a fresh host the unit does not exist yet, and a restart
+# of a missing unit would be a false failure.
+- name: Look for the rke2 unit
+  ansible.builtin.command:
+    argv: [systemctl, cat, "{{ 'rke2-server' if rke2_is_server else 'rke2-agent' }}"]
+  listen: Restart rke2 service
+  register: _rke2_unit
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+- name: Restart rke2 service
+  ansible.builtin.service:
+    name: "{{ 'rke2-server' if rke2_is_server else 'rke2-agent' }}"
+    state: restarted
+  when: not (ansible_check_mode and _rke2_unit.rc != 0)

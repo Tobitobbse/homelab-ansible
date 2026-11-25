@@ -1,0 +1,68 @@
+# roles/haproxy_lb tasks/settle_round.yml: one round of the VRRP wait: read both nodes, ask the
+# decider, and either stop or pause and recurse.
+# A failed or unreachable read must not abort the loop: it is kept as a result and the decider counts it
+# as "cannot read the pair". The per-task timeout bounds one read; without it the overall
+# deadline would only be checked between rounds.
+- name: Read the VRRP state of every load balancer
+  ansible.builtin.script:
+    cmd: "{{ _vrrp_probe_path }}"
+  delegate_to: "{{ item }}"
+  loop: "{{ groups['load_balancers'] }}"
+  loop_control:
+    label: "{{ item }}"
+  register: _vrrp_read
+  timeout: "{{ haproxy_vrrp_settle_read_timeout | int }}"
+  check_mode: false
+  changed_when: false
+  failed_when: false
+  ignore_errors: true
+  ignore_unreachable: true
+
+# The decision is a pure function of its input (files/vrrp_settle.py, run in isolated mode).
+# Exit 0 settled, 1 not yet, anything else is a refusal or a bug and fails the task.
+- name: Ask the decider whether the pair has settled
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -I
+      - "{{ _vrrp_settle_path }}"
+    stdin: >-
+      {{ {'vip': k8s_vip,
+          'hosts': _vrrp_pair,
+          'reads': haproxy_vrrp_settle_reads | int,
+          'interval_s': haproxy_vrrp_settle_interval | int,
+          'deadline_s': haproxy_vrrp_settle_timeout | int,
+          'max_rounds': haproxy_vrrp_settle_max_rounds | int,
+          't0': _vrrp_t0_epoch | int,
+          'rounds': _vrrp_rounds + [_vrrp_read.results]} | to_json }}
+  delegate_to: localhost
+  become: false
+  register: _vrrp_verdict
+  check_mode: false
+  changed_when: false
+  failed_when: _vrrp_verdict.rc not in [0, 1]
+
+# Done when settled, when the decider says the verdict is final (a hard configuration fault, or
+# the clock ran out), or when the round cap is reached.
+- name: Keep this round and the verdict, and decide whether it was the last
+  ansible.builtin.set_fact:
+    _vrrp_rounds: "{{ _vrrp_rounds + [_vrrp_read.results] }}"
+    _vrrp_result: "{{ _vrrp_verdict.stdout | from_json }}"
+    _vrrp_done: >-
+      {{ (_vrrp_verdict.rc == 0
+          or (_vrrp_verdict.stdout | from_json).final
+          or ((_vrrp_rounds | length) + 1) >= (haproxy_vrrp_settle_max_rounds | int)
+          or (ansible_check_mode and ((_vrrp_rounds | length) + 1) >= (haproxy_vrrp_settle_reads | int))) | bool }}
+
+# The pause is what makes N reads N separate samples. The decider checks the spacing too.
+- name: Wait before the next read
+  ansible.builtin.wait_for:
+    timeout: "{{ haproxy_vrrp_settle_interval | int }}"
+  delegate_to: localhost
+  become: false
+  check_mode: false
+  when: not _vrrp_done
+
+- name: Next round
+  ansible.builtin.include_tasks: settle_round.yml
+  when: not _vrrp_done

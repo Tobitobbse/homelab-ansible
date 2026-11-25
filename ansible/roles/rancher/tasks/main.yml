@@ -1,0 +1,80 @@
+# roles/rancher: Rancher through helm_release. See the role's README.md.
+
+# One play variable names the cluster, one names its credentials; they must agree.
+- name: Check that target_cluster and target_kubeconfig name the same cluster
+  ansible.builtin.assert:
+    that:
+      - target_cluster in cluster_kubeconfigs
+      - (cluster_kubeconfigs[target_cluster] | expanduser) == (target_kubeconfig | expanduser)
+    fail_msg: >-
+      target_cluster is "{{ target_cluster }}" but target_kubeconfig is
+      {{ target_kubeconfig }}. Set both in the play's vars block: rendered
+      files go to {{ helm_values_dir }}/<target_cluster>, and a mismatch would
+      file one cluster's manifests under another cluster's name.
+    quiet: true
+
+- name: Ensure the rendered-values directory exists
+  ansible.builtin.file:
+    path: "{{ helm_values_cluster_dir }}"
+    state: directory
+    mode: "0700"
+
+# The bootstrap password is the first login to a system that will hold cluster-admin rights
+# over every cluster attached to it. It belongs in a vault file, never in the repository.
+- name: Fail early if the bootstrap password is still the placeholder
+  ansible.builtin.assert:
+    that:
+      - rancher_bootstrap_password is defined
+      - rancher_bootstrap_password | length >= 12
+      - rancher_bootstrap_password != "change_me"
+    fail_msg: >-
+      Set rancher_bootstrap_password in
+      inventory/<yours>/group_vars/all/vault.yml — at least 12 characters. This
+      password is the first login to a system that will hold cluster-admin
+      rights for every cluster you attach to it.
+
+# The values carry the bootstrap password: mode 0600, and `diff: false` keeps it out of the
+# --diff output.
+- name: Render Rancher values
+  ansible.builtin.template:
+    src: values.yaml.j2
+    dest: "{{ helm_values_cluster_dir }}/rancher.yaml"
+    mode: "0600"
+  register: _rancher_values
+  diff: false
+
+# The long timeout covers the chart's own certificates and webhook.
+- name: Install Rancher
+  ansible.builtin.include_role:
+    name: helm_release
+  vars:
+    helm_release_name: rancher
+    helm_release_chart: rancher
+    helm_release_repo: "{{ rancher_repo }}"
+    helm_release_version: "{{ rancher_version }}"
+    helm_release_namespace: "{{ rancher_namespace }}"
+    helm_release_values_file: "{{ helm_values_cluster_dir }}/rancher.yaml"
+    helm_release_values_rendered_changed: "{{ _rancher_values is changed }}"
+    helm_release_timeout: "15m"
+
+- name: Wait for Rancher to become available
+  ansible.builtin.command: >
+    {{ kubectl_bin | expanduser }} -n {{ rancher_namespace }}
+    rollout status deployment/rancher --timeout=600s
+  environment:
+    KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+  changed_when: false
+
+# Rancher answers by host name: the name must resolve (local DNS or a hosts entry) before
+# the browser can open it.
+- name: Show how to reach Rancher
+  ansible.builtin.debug:
+    msg:
+      - "Rancher is installed. Before it opens in a browser, {{ rancher_hostname }} must resolve."
+      - "It needs a local DNS record in the gateway pointing {{ rancher_hostname }} at {{ rancher_address | default('the management cluster') }},"
+      - "or for a quick test this line in /etc/hosts on the machine you browse from:"
+      - "    {{ rancher_address | default('<address>') }}  {{ rancher_hostname }}"
+      - "Then open https://{{ rancher_hostname }} and log in with the bootstrap password."
+      - "The browser will warn about the certificate — expected: a name in a private domain cannot"
+      - "be certified by any public CA, so cert-manager issued a private one."
+      - "CHANGE THE PASSWORD AT THE FIRST LOGIN."

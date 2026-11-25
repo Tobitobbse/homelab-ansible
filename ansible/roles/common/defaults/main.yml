@@ -1,0 +1,44 @@
+# roles/common: base setup of an Ubuntu VM: disk growth, a data disk found by its stable id, sshd hardening with guards. See the role's README.md.
+
+# A small set of tools worth having on every VM you log into. Extend it per group.
+common_packages:
+  - curl
+  - git
+  - htop
+  - vim
+
+# Quoted on purpose: YAML turns an unquoted yes/no into a boolean and sshd_config wants the word.
+# "no" by default: the role checks that every login user has a key first and refuses otherwise.
+ssh_password_auth: "no"
+# Empty leaves KbdInteractiveAuthentication to the distribution; "yes" or "no" pins it.
+ssh_kbd_interactive_auth: ""
+
+# A second virtual disk by its stable id, never /dev/sdb: the letter depends on probe order, the id does not.
+common_data_disk_device: /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1
+# Second, independent identity: lsblk must report this serial, or the role refuses to touch the disk.
+common_data_disk_serial: drive-scsi1
+common_data_disk_path: /srv/data
+common_data_disk_label: data
+common_data_disk_mode: "0755"
+common_data_disk_fstype: ext4
+common_data_disk_opts: defaults
+
+# The disk must look like a plain virtual disk. A replicated volume attached over iSCSI reports another vendor and is never formatted by this role.
+common_data_disk_vendor: QEMU
+common_data_disk_model: QEMU HARDDISK
+# Size of the window at the start and at the end of the disk that must read as zeros before it counts as empty. Partition tables, LVM and RAID headers live there.
+common_data_disk_zero_window_bytes: 16777216
+
+# false: decide and verify, but leave partitioning and formatting to the caller.
+common_data_disk_format: true
+
+# SCSI command timeout of virtual disks. The kernel default turns a short stall on the storage side into I/O errors inside the guest; a longer timeout rides it out.
+common_disk_timeout_seconds: 120
+
+# The physical volume is only resized when it lags the partition by more than this, so alignment remainders do not report a change on every run.
+common_disk_grow_pv_slack_bytes: 16777216
+
+# Off keeps the distribution's weekly timer. On runs fstrim every day at the time below (UTC) with a random delay, so many guests do not trim shared storage in the same second.
+common_fstrim_daily: false
+common_fstrim_time: "03:00:00"
+common_fstrim_delay_minutes: 60

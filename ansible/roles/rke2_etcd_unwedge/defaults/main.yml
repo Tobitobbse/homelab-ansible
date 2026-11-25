@@ -1,0 +1,34 @@
+# roles/rke2_etcd_unwedge: a watchdog that frees etcd when rke2-server hangs on its own log pipe. See the role's README.md.
+---
+
+# The unit whose restart loop is watched.
+rke2_etcd_unwedge_unit: "rke2-server.service"
+rke2_etcd_unwedge_etcd_comm: "etcd"
+rke2_etcd_unwedge_runtime_comm: "containerd"
+
+# Kernel wait-channel names that mean "blocked writing to a pipe". They vary by kernel version.
+rke2_etcd_unwedge_wchan_allow:
+  - pipe_write
+  - anon_pipe_write
+
+rke2_etcd_unwedge_interval: "1min"
+
+# Act only once the unit has restarted this many times: a single restart is normal.
+rke2_etcd_unwedge_min_restarts: 6
+
+# Consecutive observations of the same wedged process before it is signalled.
+rke2_etcd_unwedge_confirmations: 3
+
+# A process younger than this (seconds) is still starting and is left alone.
+rke2_etcd_unwedge_min_etcd_age: 180
+
+# Seconds between two signals; a second kill soon after the first would not fix what the first did not.
+rke2_etcd_unwedge_cooldown: 3600
+# Daily cap; beyond it the watchdog refuses and a human has to look.
+rke2_etcd_unwedge_max_kills_24h: 3
+
+# Seconds to wait for the unit to become active again after a signal.
+rke2_etcd_unwedge_wait_after: 600
+
+rke2_etcd_unwedge_state_file: "/var/lib/rke2-etcd-unwedge/state.json"
+rke2_etcd_unwedge_metrics_file: "{{ node_exporter_textfile_dir }}/rke2_etcd_unwedge.prom"

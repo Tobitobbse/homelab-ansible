@@ -1,0 +1,27 @@
+# roles/local_path_storage: the local-path provisioner for a single-node cluster, on its own data disk. See the role's README.md.
+
+# The provisioner release; a version bump is an edit here, nowhere else.
+local_path_storage_version: ""
+local_path_storage_image: "docker.io/rancher/local-path-provisioner:{{ local_path_storage_version }}"
+
+# Used for the helper pod that creates and removes volume directories, and by the probe.
+local_path_storage_helper_image: ""
+
+# Must be a mount point of its own (the role refuses to continue otherwise): put it on the
+# data disk, not on the root file system.
+local_path_storage_path: /opt/local-path-provisioner
+
+local_path_storage_class: "local-path"
+
+# Whether this class is the cluster's default. Exactly one default may exist.
+local_path_storage_default_class: true
+
+# Retain keeps the directory when a claim is deleted. Delete would run `rm -rf` on it at once.
+local_path_storage_reclaim_policy: "Retain"
+
+# RKE2's auto-apply directory.
+local_path_storage_manifest_dir: /var/lib/rancher/rke2/server/manifests
+
+# Run the end-to-end probe after the install.
+local_path_storage_probe: true
+local_path_storage_probe_namespace: "local-path-probe"

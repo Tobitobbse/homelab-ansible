@@ -1,0 +1,45 @@
+#jinja2: trim_blocks: True, lstrip_blocks: True
+#!/usr/sbin/nft -f
+# roles/host_firewall: an nftables input allowlist that cannot lock out the SSH session applying it. See the role's README.md.
+
+# Declare the table, then delete and recreate it: loading is idempotent and replaces the whole table atomically in one transaction.
+table inet host_firewall
+delete table inet host_firewall
+
+table inet host_firewall {
+{% for svc in host_firewall_allow %}
+	set {{ svc.name }}_v4 {
+		type ipv4_addr
+		flags interval
+		elements = { {{ svc.sources | join(', ') }} }
+	}
+
+{% endfor %}
+	# Default drop. Everything below is an explicit exception.
+	chain input {
+		type filter hook input priority filter; policy drop;
+
+		# Replies and connections that were already allowed keep working; invalid packets are dropped.
+		ct state established,related accept
+		ct state invalid drop
+		iifname "lo" accept
+
+		# ICMP and ICMPv6 are needed for path MTU discovery, neighbour discovery and ping, with echo requests capped.
+		icmp type echo-request limit rate 5/second accept
+		icmp type { destination-unreachable, time-exceeded, parameter-problem } accept
+		icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert } accept
+		icmpv6 type echo-request limit rate 5/second accept
+		icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } accept
+
+		# DHCP replies, for hosts that get their address by DHCP.
+		udp sport 67 udp dport 68 accept
+
+{% for svc in host_firewall_allow %}
+		ip saddr @{{ svc.name }}_v4 {{ svc.proto | default('tcp') }} dport {{ svc.port }} accept
+{% endfor %}
+{% if host_firewall_log_drops | bool %}
+
+		limit rate 12/minute burst 5 packets log prefix "host_firewall drop: " level info
+{% endif %}
+	}
+}

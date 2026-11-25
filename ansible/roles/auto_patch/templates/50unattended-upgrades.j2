@@ -1,0 +1,23 @@
+// roles/auto_patch: unattended security updates, proven through apt-config, plus a patch-age metric. See the role's README.md.
+// {{ ansible_managed }}
+// Only the origins listed in auto_patch_origins.
+Unattended-Upgrade::Allowed-Origins {
+{% for o in auto_patch_origins %}
+    "{{ o }}";
+{% endfor %}
+};
+
+Unattended-Upgrade::Automatic-Reboot "{{ 'true' if auto_patch_reboot else 'false' }}";
+Unattended-Upgrade::Automatic-Reboot-WithUsers "{{ 'true' if auto_patch_reboot else 'false' }}";
+Unattended-Upgrade::Automatic-Reboot-Time "{{ auto_patch_reboot_time }}";
+
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "{{ 'true' if auto_patch_autoremove else 'false' }}";
+Unattended-Upgrade::Remove-New-Unused-Dependencies "{{ 'true' if auto_patch_autoremove else 'false' }}";
+
+// Upgrade in small steps so an interrupted run leaves a consistent system.
+Unattended-Upgrade::MinimalSteps "true";
+
+Unattended-Upgrade::SyslogEnable "true";
+{% if auto_patch_mail_on_error_only %}
+Unattended-Upgrade::MailReport "on-change";
+{% endif %}

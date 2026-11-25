@@ -1,0 +1,12 @@
+# roles/rke2_etcd_offsite: a copy of the RKE2 etcd snapshots off the cluster. See the role's README.md.
+[Unit]
+Description=Copy the etcd snapshot and the cluster CA off the node, after rke2's own snapshot
+
+# Runs after the cluster's own snapshots; `Persistent` catches up a run missed while the node was down.
+[Timer]
+OnCalendar=*-*-* {{ rke2_etcd_offsite_hours }}:{{ '%02d' | format(rke2_etcd_offsite_minute | int) }}:00 UTC
+Persistent=true
+RandomizedDelaySec=2min
+
+[Install]
+WantedBy=timers.target

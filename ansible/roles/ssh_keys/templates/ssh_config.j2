@@ -1,0 +1,30 @@
+#jinja2: trim_blocks: True, lstrip_blocks: True
+# roles/ssh_keys: one key pair per connection on the control node; the public halves go into the key registry. See the role's README.md.
+# Connection sharing: one master connection per target, so repeated Ansible runs and logins reuse it. ControlPath uses the hash %C to stay short.
+Host *
+    ControlMaster auto
+    ControlPath ~/.ssh/control/%C
+    ControlPersist 5m
+    ServerAliveInterval 30
+    ServerAliveCountMax 4
+
+Host *.{{ site_domain | default('home.arpa') }}{% for t in ssh_key_targets_root %} !{{ t }}{% endfor %}
+
+    StrictHostKeyChecking {{ ssh_keys_strict_host_key_checking | default('yes') }}
+    UserKnownHostsFile {{ ssh_keys_known_hosts_file | default('~/.ssh/known_hosts') }}
+    LogLevel ERROR
+
+# One Host block per connection that asked for it. IdentitiesOnly stops the client from offering every key it knows to a server that counts failed attempts.
+{% for c in _connections if c.local_user == _local_user and c.ssh_config %}
+Host {{ c.target_short }}
+    HostName {{ hostvars[c.target]['ansible_host'] if (c.target in hostvars and 'ansible_host' in hostvars[c.target]) else c.target }}
+    User {{ c.remote_user }}
+    IdentityFile ~/.ssh/{{ c.name }}_ed25519
+    IdentitiesOnly yes
+{% if c.target not in ssh_key_targets_root %}
+    StrictHostKeyChecking {{ ssh_keys_strict_host_key_checking | default('yes') }}
+    UserKnownHostsFile {{ ssh_keys_known_hosts_file | default('~/.ssh/known_hosts') }}
+    LogLevel ERROR
+{% endif %}
+
+{% endfor %}

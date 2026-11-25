@@ -1,0 +1,4 @@
+__pycache__/
+*.retry
+ansible/inventory/*/group_vars/**/vault.yml
+ansible/inventory/mine/

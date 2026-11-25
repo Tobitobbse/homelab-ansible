@@ -1,0 +1,6 @@
+# roles/shell_aliases: shell aliases for every interactive shell, proven in a real shell after the write. See the role's README.md.
+---
+# The alias file in the repository. Add an alias there; the role proves it arrives.
+shell_aliases_src: "{{ repo_root }}/ansible/files/bash_aliases.sh"
+# A file of its own, so the block in the system bashrc stays two lines and the aliases are changed in one place.
+shell_aliases_dest: /etc/shell-aliases.sh

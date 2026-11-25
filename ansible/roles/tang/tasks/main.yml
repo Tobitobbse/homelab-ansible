@@ -1,0 +1,103 @@
+# roles/tang: a Tang server for network-bound disk encryption (clevis), reachable only from its
+# clients. The keys are generated once and never replaced; the advertisement is read back at the end.
+---
+- name: Install Tang
+  ansible.builtin.apt:
+    name: "{{ tang_packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Create the drop-in directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - /etc/systemd/system/tangd.socket.d
+    - /etc/systemd/system/tangd@.service.d
+
+# A drop-in instead of an edited unit file: a package upgrade replaces the unit, not the drop-in.
+- name: Listen on tang_port
+  ansible.builtin.template:
+    src: port.conf.j2
+    dest: /etc/systemd/system/tangd.socket.d/port.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart tangd.socket
+
+# Tang answers anyone who can reach it (its advertisement is public by design), so the
+# allowlist is a second layer behind the network firewall.
+- name: Allow only the unlocking hosts (socket and per-connection service)
+  ansible.builtin.template:
+    src: ip-allow.conf.j2
+    dest: "/etc/systemd/system/{{ item.unit }}.d/ip-allow.conf"
+    owner: root
+    group: root
+    mode: "0644"
+  vars:
+    _section: "{{ item.section }}"
+  loop:
+    - {unit: tangd.socket, section: Socket}
+    - {unit: "tangd@.service", section: Service}
+  loop_control:
+    label: "{{ item.unit }}"
+  notify: Restart tangd.socket
+
+# Generated ONCE: a new key set would orphan every disk bound to the old one. `creates` makes
+# the task idempotent.
+- name: Generate the Tang keys if there are none
+  ansible.builtin.command:
+    argv: [/usr/libexec/tangd-keygen, "{{ tang_keydir }}"]
+    creates: "{{ tang_keydir }}/*.jwk"
+  notify: Restart tangd.socket
+
+- name: Keep tangd.socket enabled and running
+  ansible.builtin.systemd:
+    name: tangd.socket
+    enabled: true
+    state: started
+    daemon_reload: true
+
+# Flush the handlers here so the read-back below talks to the configuration this run wrote.
+- name: Apply a pending restart now, before the read-back
+  ansible.builtin.meta: flush_handlers
+
+# A listening socket is not a working server. The question is whether Tang answers with a
+# signed advertisement; this read changes nothing, so it also runs in --check.
+- name: Read back the advertisement
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ tang_port }}/adv"
+    return_content: true
+  register: _tang_adv
+  changed_when: false
+  check_mode: false
+  retries: 5
+  delay: 2
+  until: _tang_adv.status | default(0) == 200
+  when: not ansible_check_mode
+
+- name: Fail if the advertisement is not a signed key set
+  ansible.builtin.assert:
+    that: "'\"signatures\"' in _tang_adv.content and '\"payload\"' in _tang_adv.content"
+    fail_msg: "Tang on {{ inventory_hostname }}:{{ tang_port }} answered, but not with a JWS advertisement. Do not bind a disk to it."
+    success_msg: "Tang on {{ inventory_hostname }} serves a signed advertisement."
+    quiet: true
+  when: not ansible_check_mode
+
+# The thumbprint a client pins when it binds: clevis luks bind -d <device> tang '{"url": ..., "thp": ...}'.
+- name: Read the signing-key thumbprint
+  ansible.builtin.command:
+    argv: [/usr/bin/tang-show-keys, "{{ tang_port }}"]
+  register: _tang_thp
+  changed_when: false
+  check_mode: false
+  when: not ansible_check_mode
+
+- name: Show the thumbprint
+  ansible.builtin.debug:
+    msg: "{{ inventory_hostname }} tang thumbprint: {{ _tang_thp.stdout | trim }}"
+  when: not ansible_check_mode

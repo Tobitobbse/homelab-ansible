@@ -1,0 +1,179 @@
+# roles/common: base setup of an Ubuntu VM, one included file per concern, each with its own tag.
+
+# First, so everything after it sees the final size. Growing is safe to repeat.
+- name: Disk grow
+  ansible.builtin.import_tasks: disk_grow.yml
+  tags: [disk_grow]
+
+- name: xfsprogs for an XFS data disk
+  ansible.builtin.import_tasks: xfsprogs.yml
+  tags: [data_disk]
+
+- name: Data disk
+  ansible.builtin.import_tasks: data_disk.yml
+  tags: [data_disk]
+
+- name: Data disk mount
+  ansible.builtin.import_tasks: data_disk_mount.yml
+  tags: [data_disk]
+
+# On Ubuntu ssh.socket can own port 22. The role switches to a plain always-on daemon, so restarts and the listener guard behave the same everywhere. Read-only, runs in --check.
+- name: Check whether this host uses systemd socket activation for SSH
+  ansible.builtin.command: systemctl cat ssh.socket
+  register: _ssh_socket
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+# Before anything touches sshd.
+- name: sshd listener guard
+  ansible.builtin.import_tasks: sshd_listener_guard.yml
+  tags: [sshd]
+
+- name: Stop and disable ssh.socket
+  ansible.builtin.systemd_service:
+    name: ssh.socket
+    enabled: false
+    state: stopped
+  when: _ssh_socket.rc == 0
+
+- name: Run sshd as an always-on daemon
+  ansible.builtin.systemd_service:
+    name: ssh.service
+    enabled: true
+    state: started
+  when: _ssh_socket.rc == 0
+
+# System-wide: /etc/gitconfig includes it, so every account gets the aliases without a per-user file.
+- name: Deploy the shared git alias file
+  ansible.builtin.copy:
+    src: "{{ repo_root }}/git-aliases.gitconfig"
+    dest: /etc/git-aliases.gitconfig
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Point the system git config at it
+  ansible.builtin.blockinfile:
+    path: /etc/gitconfig
+    marker: "# {mark} ANSIBLE MANAGED — shared git aliases"
+    block: |
+      [include]
+        path = /etc/git-aliases.gitconfig
+    create: true
+    mode: "0644"
+
+# include_role with apply: tags, so `--tags aliases` runs the role without the rest of this one.
+- name: Shell aliases, system-wide
+  ansible.builtin.include_role:
+    name: shell_aliases
+    apply:
+      tags: [aliases]
+  tags: [aliases]
+
+# Only with the optional caching proxy. A read-only account; mode 0600 and no_log keep the credential out of other users' reach and out of the output.
+- name: apt login for the artifact proxy (read-only account)
+  ansible.builtin.copy:
+    dest: /etc/apt/auth.conf.d/proxy.conf
+    content: "machine {{ artifact_proxy_host }} login {{ proxy_reader_apt }} password {{ artifact_proxy_readers[proxy_reader_apt] }}\n"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+  when:
+    - artifact_proxy_enabled | bool
+    - artifact_proxy_reader_enabled | bool
+
+- name: netrc for root's downloads from the artifact proxy
+  ansible.builtin.copy:
+    dest: /root/.netrc
+    content: "machine {{ artifact_proxy_host }} login {{ proxy_reader_apt }} password {{ artifact_proxy_readers[proxy_reader_apt] }}\n"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+  when:
+    - artifact_proxy_enabled | bool
+    - artifact_proxy_reader_enabled | bool
+
+# The gate proves that the proxy serves this host BEFORE the sources are changed. Pointing apt at a proxy that does not work leaves the host without any mirror.
+- name: Refuse the switch if apt could not fetch through the artifact proxy from here
+  ansible.builtin.import_role:
+    name: artifact_proxy_gate
+  vars:
+    artifact_proxy_gate_consumer: "apt"
+    artifact_proxy_gate_netrc: "{{ '/etc/apt/auth.conf.d/proxy.conf' if artifact_proxy_reader_enabled | bool else '' }}"
+  when: artifact_proxy_enabled | bool
+
+# force: false keeps the ORIGINAL file; a later run never overwrites it with the proxied version.
+- name: Keep a copy of the stock apt sources (once)
+  ansible.builtin.copy:
+    src: /etc/apt/sources.list.d/ubuntu.sources
+    dest: /etc/apt/sources.list.d/ubuntu.sources.stock
+    remote_src: true
+    force: false
+    mode: "0644"
+  when: artifact_proxy_enabled | bool
+  failed_when: false
+
+- name: Point apt at the artifact proxy
+  ansible.builtin.template:
+    src: ubuntu.sources.j2
+    dest: /etc/apt/sources.list.d/ubuntu.sources
+    owner: root
+    group: root
+    mode: "0644"
+  when: artifact_proxy_enabled | bool
+  register: _apt_sources
+
+# The way back. failed_when: false because a host that never had the proxy has no copy to restore.
+- name: Restore the stock apt sources when the proxy is switched off
+  ansible.builtin.copy:
+    src: /etc/apt/sources.list.d/ubuntu.sources.stock
+    dest: /etc/apt/sources.list.d/ubuntu.sources
+    remote_src: true
+    mode: "0644"
+  when:
+    - not (artifact_proxy_enabled | bool)
+    - ansible_facts.distribution == "Ubuntu"
+  failed_when: false
+  register: _apt_restore
+
+- name: Refresh the package index after changing sources
+  ansible.builtin.apt:
+    update_cache: true
+  when: _apt_sources is changed or _apt_restore is changed
+
+# cache_valid_time avoids refreshing the index on every run.
+- name: Update apt cache
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 3600
+
+# A dist upgrade installs the new dependencies a kernel update needs; autoremove drops what nothing needs any more.
+- name: Upgrade all packages
+  ansible.builtin.apt:
+    upgrade: dist
+    autoremove: true
+
+- name: Install common packages
+  ansible.builtin.apt:
+    name: "{{ common_packages }}"
+    state: present
+
+# Last of the sshd steps: by now the packages and keys are in place.
+- name: sshd password authentication
+  ansible.builtin.import_tasks: sshd_password_auth.yml
+  tags: [sshd]
+
+- name: Disk timeout
+  ansible.builtin.import_tasks: disk_timeout.yml
+  tags: [disk_timeout]
+
+- name: Network wait-online
+  ansible.builtin.import_tasks: wait_online.yml
+  tags: [wait_online]
+
+- name: Daily fstrim
+  ansible.builtin.import_tasks: fstrim.yml
+  tags: [fstrim]

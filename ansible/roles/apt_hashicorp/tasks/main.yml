@@ -1,0 +1,37 @@
+# roles/apt_hashicorp: install the vendor key through apt_signing_key, then describe the repository
+# in deb822 form and refresh the index.
+---
+
+- name: Check and install the HashiCorp signing key
+  ansible.builtin.import_tasks: signing_key.yml
+
+# One .sources file with Signed-By: the key is trusted for this repository only. Suite and
+# architecture come from facts, so the same role serves several releases.
+- name: Describe the repository in deb822 form
+  ansible.builtin.copy:
+    dest: /etc/apt/sources.list.d/hashicorp.sources
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      Types: deb
+      URIs: {{ hashicorp_apt_uri }}
+      Suites: {{ ansible_facts['distribution_release'] }}
+      Components: main
+      Architectures: {{ 'amd64' if ansible_facts['architecture'] == 'x86_64' else ansible_facts['architecture'] }}
+      Signed-By: {{ hashicorp_apt_keyring }}
+
+# Two entries for one repository make apt warn about duplicates.
+- name: Remove the hand-written legacy list file
+  ansible.builtin.file:
+    path: /etc/apt/sources.list.d/hashicorp.list
+    state: absent
+
+# Retried: a mirror can answer a moment late, and a failure here would hide the real result.
+- name: Refresh the package index
+  ansible.builtin.apt:
+    update_cache: true
+  register: _hc_update
+  retries: 2
+  delay: 3
+  until: _hc_update is succeeded

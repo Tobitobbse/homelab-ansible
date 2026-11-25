@@ -1,0 +1,7 @@
+# roles/docker handlers.
+
+# Notified by a change of daemon.json.
+- name: Restart docker
+  ansible.builtin.service:
+    name: docker
+    state: restarted

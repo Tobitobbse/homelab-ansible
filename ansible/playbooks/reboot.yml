@@ -1,0 +1,226 @@
+# playbooks/reboot.yml: a rolling reboot, one host at a time, each proven to serve again before the
+# next. Usage:
+#   ansible-playbook playbooks/reboot.yml                   # everything, in order
+#   ansible-playbook playbooks/reboot.yml -l load_balancers  # just those
+#   ansible-playbook playbooks/reboot.yml --check           # verify only, no reboot
+# Order: the load balancers first (the virtual address fails over to the other node, so nothing
+# notices, and the path into the cluster is known good before any cluster node needs it), then the
+# cluster nodes. The machine that runs the play is not in it; reboot it last, by hand.
+# With a single control-plane node the Kubernetes API is gone while it reboots. Running workloads
+# keep running; nothing can be scheduled or changed in that window.
+
+# Check the assumptions BEFORE anything goes down. The waits identify a machine by its
+# Kubernetes node name, assumed to be the short hostname; if that is wrong, the time to learn it
+# is now, not with a node already rebooting.
+- name: Check what we are about to reboot
+  hosts: control
+  gather_facts: false
+  become: false
+
+  tasks:
+    # Read-only, so it runs in --check too: the assertion below needs real data.
+    - name: Ask the cluster for its node names
+      ansible.builtin.command:
+        argv: ["{{ kubectl_bin | expanduser }}", get, nodes, -o, json]
+      environment:
+        KUBECONFIG: "{{ item | expanduser }}"
+      register: _node_json
+      check_mode: false
+      changed_when: false
+      loop:
+        - "{{ kubeconfig_path }}"
+      loop_control:
+        label: "{{ item | basename }}"
+
+    - name: Collect them into one list
+      ansible.builtin.set_fact:
+        _known_nodes: >-
+          {{ _node_json.results | map(attribute='stdout') | map('from_json')
+             | map(attribute='items') | flatten
+             | map(attribute='metadata.name') | sort | list }}
+
+    - name: Every host we will wait for must exist as a node
+      ansible.builtin.assert:
+        that:
+          - _expected | difference(_known_nodes) | length == 0
+        fail_msg: >-
+          These inventory hosts have no matching Kubernetes node:
+          {{ _expected | difference(_known_nodes) }}. The clusters know:
+          {{ _known_nodes }}. The waits in this playbook look nodes up by short
+          hostname — fix the mismatch before rebooting anything.
+        success_msg: "All {{ _expected | length }} cluster nodes found: {{ _expected | join(', ') }}"
+      vars:
+        _expected: >-
+          {{ groups['rke2_cluster']
+             | map('split', '.') | map('first') | sort | list }}
+
+# serial: 1. The VRRP wait before and after each reboot (roles/haproxy_lb tasks/settle.yml)
+# keeps the next load balancer from going down until the pair is at rest.
+- name: Reboot the load balancers
+  hosts: load_balancers
+  become: true
+  serial: 1
+
+  tasks:
+    # Check first, reboot second: a variable that is missing for these hosts would only be
+    # discovered with a node already down.
+    - name: The VRRP wait after the reboot must have everything it needs
+      ansible.builtin.assert:
+        that:
+          - k8s_vip is defined
+          - haproxy_vrrp_priorities is defined
+          - groups['load_balancers'] | reject('in', haproxy_vrrp_priorities) | list | length == 0
+          - groups['load_balancers'] | map('extract', hostvars) | rejectattr('node_ip', 'defined') | list | length == 0
+        fail_msg: >-
+          The VRRP wait after the reboot needs k8s_vip, a haproxy_vrrp_priorities entry for every
+          load balancer and a node_ip for each — fix the inventory before rebooting anything.
+        success_msg: "The pair is described in the inventory: {{ groups['load_balancers'] | join(', ') }}, VIP {{ k8s_vip }}."
+
+    # Fails the play, and so stops the reboot, unless the pair is settled within the role's
+    # timeout: taking down one half of a pair that is not at rest is how a failover becomes an
+    # outage.
+    - name: Wait until VRRP is at rest BEFORE this load balancer goes down
+      ansible.builtin.include_role:
+        name: haproxy_lb
+        tasks_from: settle.yml
+      vars:
+        haproxy_vrrp_settle_phase: before
+
+    - name: Reboot and wait for SSH to answer again
+      ansible.builtin.reboot:
+        reboot_timeout: 600
+        post_reboot_delay: 45
+        msg: "Rolling reboot from playbooks/reboot.yml"
+      when: not ansible_check_mode
+
+    - name: Wait for HAProxy to serve its stats page again
+      ansible.builtin.wait_for:
+        host: "{{ node_ip }}"
+        port: "{{ haproxy_stats_port }}"
+        timeout: 300
+      delegate_to: "{{ groups['control'][0] }}"
+      become: false
+
+    - name: The VIP must still answer on the Kubernetes API port
+      ansible.builtin.wait_for:
+        host: "{{ k8s_vip }}"
+        port: 6443
+        timeout: 300
+      delegate_to: "{{ groups['control'][0] }}"
+      become: false
+
+    # Not "the virtual address answers" but "it is on the node that should hold it, and stays
+    # there".
+    - name: Wait until VRRP has settled, so the next load balancer may go down
+      ansible.builtin.include_role:
+        name: haproxy_lb
+        tasks_from: settle.yml
+      vars:
+        haproxy_vrrp_settle_phase: after
+
+# Two gates before the next node goes down: the node is Ready, and storage has finished
+# rebuilding. The second is the important one: a volume with two replicas survives one node
+# reboot and does not survive the second starting before the first replica is back.
+- name: Reboot the workload cluster nodes
+  hosts: rke2_cluster
+  become: true
+  serial: 1
+
+  tasks:
+    # The first play cannot catch this: it runs on the control node, where every variable below
+    # happens to be defined. These waits run against the cluster hosts, where a variable scoped to
+    # another group is undefined, which is otherwise only discovered after the reboot.
+    - name: The waits after the reboot must have everything they need
+      ansible.builtin.assert:
+        that:
+          - kubectl_bin is defined
+          - kubeconfig_path is defined
+          - longhorn_namespace is defined
+        fail_msg: >-
+          Undefined here: {{ ['kubectl_bin', 'kubeconfig_path', 'longhorn_namespace']
+                              | reject('in', vars) | list }}.
+          These are read on the cluster hosts, so they belong in inventory/<yours>/group_vars/all/vars.yml —
+          a definition under group_vars/<some other group> is invisible here.
+        success_msg: "Ready to reboot {{ inventory_hostname_short }}."
+
+    - name: Reboot and wait for SSH to answer again
+      ansible.builtin.reboot:
+        reboot_timeout: 600
+        post_reboot_delay: 45
+        msg: "Rolling reboot from playbooks/reboot.yml"
+      when: not ansible_check_mode
+
+    # kubectl wait blocks until the condition holds, but it needs the API to be answering first,
+    # which it is not while the control-plane node itself is coming back. Hence the retries around
+    # the whole call.
+    - name: Wait until the node reports Ready
+      ansible.builtin.command:
+        argv:
+          - "{{ kubectl_bin | expanduser }}"
+          - wait
+          - --for=condition=Ready
+          - "node/{{ inventory_hostname_short }}"
+          - --timeout=120s
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path | expanduser }}"
+      delegate_to: "{{ groups['control'][0] }}"
+      become: false
+      register: _ready
+      check_mode: false
+      until: _ready.rc == 0
+      retries: 36
+      delay: 10
+      changed_when: false
+
+    # robustness is Longhorn's own word: healthy, degraded, faulted, and "unknown" for a volume that
+    # is not attached. Only attached volumes can be rebuilding, so only degraded and faulted block.
+    # ['items'] and not .items: on a dict, Jinja resolves .items to the dictionary's own method, and
+    # the comparison would silently work on a method object. The same trap applies to .keys,
+    # .values, .get and .update; subscript syntax has no such ambiguity.
+    - name: Wait until no Longhorn volume is still rebuilding
+      ansible.builtin.command:
+        argv:
+          - "{{ kubectl_bin | expanduser }}"
+          - --namespace
+          - "{{ longhorn_namespace }}"
+          - get
+          - volumes.longhorn.io
+          - -o
+          - json
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path | expanduser }}"
+      delegate_to: "{{ groups['control'][0] }}"
+      become: false
+      register: _volumes
+      check_mode: false
+      until: >-
+        _volumes.rc == 0 and
+        ((_volumes.stdout | default('{"items":[]}', true) | from_json)['items']
+         | map(attribute='status.robustness', default='unknown')
+         | select('in', ['degraded', 'faulted'])
+         | list | length == 0)
+      retries: 60
+      delay: 10
+      changed_when: false
+
+    - name: Report the volume state this node came back to
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname_short }}: Ready, and
+          {{ (_volumes.stdout | from_json)['items'] | length }} Longhorn volume(s),
+          none degraded.
+
+# The machine that ran this play reboots on its own terms.
+- name: What is left
+  hosts: control
+  gather_facts: false
+  become: false
+
+  tasks:
+    - name: The control node reboots by hand
+      ansible.builtin.debug:
+        msg:
+          - "Every VM but this one is back and serving."
+          - "The control node is the machine that ran this play, so it reboots on its own terms:"
+          - "    sudo reboot"
+          - "Nothing depends on it — no workload, no VIP, no etcd member."

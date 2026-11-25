@@ -1,0 +1,10 @@
+# roles/qemu_guest_agent: the QEMU guest agent a hypervisor needs for clean shutdowns and file-system freeze. See the role's README.md.
+
+# VM id on the hypervisor; empty skips the hypervisor-side ping.
+qemu_guest_agent_vmid: ""
+
+# Hypervisor node to ask; any cluster member can answer.
+qemu_guest_agent_pve_host: "{{ groups['hypervisors'] | first }}"
+
+# Device the agent listens on inside the guest.
+qemu_guest_agent_port: /dev/virtio-ports/org.qemu.guest_agent.0

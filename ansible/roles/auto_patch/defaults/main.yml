@@ -1,0 +1,24 @@
+# roles/auto_patch: unattended security updates, proven through apt-config, plus a patch-age metric. See the role's README.md.
+---
+
+# Only security origins install themselves. Ordinary updates wait for a deliberate update run.
+auto_patch_origins:
+  - "${distro_id}:${distro_codename}-security"
+  - "${distro_id}ESMApps:${distro_codename}-apps-security"
+  - "${distro_id}ESM:${distro_codename}-infra-security"
+
+# Reboot automatically when an update asks for it, in the window below. Set false where reboots are scheduled by hand or by another mechanism.
+auto_patch_reboot: true
+# Local time of the host.
+auto_patch_reboot_time: "02:00"
+
+# Remove old kernels and dependencies nothing needs, so /boot does not fill up.
+auto_patch_autoremove: true
+
+# With this set, mail (if the host can send it) only goes out when a run changed something.
+auto_patch_mail_on_error_only: true
+
+# The patch-age collector: it writes the age of the last successful run as metrics for the textfile collector of node_exporter.
+auto_patch_age_script: /usr/local/sbin/patch-age
+auto_patch_age_metrics_file: "{{ node_exporter_textfile_dir }}/patch_age.prom"
+auto_patch_age_interval: 15min

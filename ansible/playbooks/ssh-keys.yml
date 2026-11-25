@@ -1,0 +1,10 @@
+# One key pair per connection, generated on the control node; the public halves land in
+# ansible/files/authorized_keys/, which roles/users then treats as the only truth.
+#   ansible-playbook playbooks/ssh-keys.yml --check --diff
+#   ansible-playbook playbooks/ssh-keys.yml && git add ansible/files/authorized_keys
+
+- name: Key pairs and the public key registry
+  hosts: control
+  become: false     # the role escalates per task, to the owner of each key
+  roles:
+    - ssh_keys

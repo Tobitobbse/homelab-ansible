@@ -1,0 +1,24 @@
+# roles/host_firewall: an nftables input allowlist that cannot lock out the SSH session applying it. See the role's README.md.
+[Unit]
+Description=Host firewall (nftables table inet host_firewall)
+Documentation=file:/etc/host-firewall/ruleset.nft
+# Loaded before the network comes up, so there is no window at boot in which the host is reachable without a ruleset.
+Wants=network-pre.target
+After=nftables.service
+Before=network-pre.target shutdown.target
+Conflicts=shutdown.target
+DefaultDependencies=no
+
+[Service]
+# RemainAfterExit makes the unit read as active while the table is loaded; ExecStop removes it.
+Type=oneshot
+RemainAfterExit=yes
+StandardInput=null
+ProtectSystem=full
+ProtectHome=true
+ExecStart=/usr/sbin/nft -f /etc/host-firewall/ruleset.nft
+ExecReload=/usr/sbin/nft -f /etc/host-firewall/ruleset.nft
+ExecStop=/usr/sbin/nft delete table inet host_firewall
+
+[Install]
+WantedBy=sysinit.target

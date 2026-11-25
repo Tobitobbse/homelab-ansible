@@ -1,0 +1,18 @@
+# roles/auto_patch: unattended security updates, proven through apt-config, plus a patch-age metric. See the role's README.md.
+[Unit]
+Description=Write the unattended-upgrades age into node_exporter's textfile directory
+
+[Service]
+Type=oneshot
+ExecStart={{ auto_patch_age_script }}
+Environment="PATCH_AGE_OUTPUT={{ auto_patch_age_metrics_file }}"
+User=root
+# The collector reads two file times and writes one file: no capabilities, no network, a read-only filesystem except its output directory.
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths={{ auto_patch_age_metrics_file | dirname }}
+ProtectHome=true
+PrivateTmp=true
+PrivateNetwork=true
+NoNewPrivileges=true
+TimeoutStartSec=60

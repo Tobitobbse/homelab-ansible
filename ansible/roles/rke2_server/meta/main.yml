@@ -1,0 +1,5 @@
+# roles/rke2_server: RKE2 control-plane nodes: the first one bootstraps, further ones join one at a time. See the role's README.md.
+# The shared node preparation runs first, told that this is a server.
+dependencies:
+  - role: rke2_common
+    rke2_is_server: true

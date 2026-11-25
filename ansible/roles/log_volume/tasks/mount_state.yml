@@ -1,0 +1,38 @@
+# roles/log_volume: how is the log path mounted right now? Sets _lv_mount_state to none, adopted,
+# foreign or unknown, and stops on the last two.
+---
+# findmnt answers per mount point. Exit 1 with no output means "not a mount point"; any other
+# failure is not the same thing, so the result is judged rather than trusted.
+- name: Read how {{ log_volume_path }} is mounted
+  ansible.builtin.command:
+    argv: [findmnt, --noheadings, --output, "SOURCE,FSTYPE,OPTIONS", --mountpoint, "{{ log_volume_path }}"]
+  register: _lv_findmnt
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+# none: nothing is mounted there. adopted: mounted from this role's volume. foreign: mounted from
+# something else. unknown: findmnt did not answer clearly. Only the first two are states the role
+# understands.
+- name: Judge the mount state of {{ log_volume_path }}
+  ansible.builtin.set_fact:
+    _lv_mount_state: >-
+      {%- set f = _lv_findmnt -%}
+      {%- set src = (f.stdout | default('') | trim).split() | first | default('') -%}
+      {%- if f.rc | default(-1) == 1 and (f.stdout | default('x')) == '' and (f.stderr | default('x')) == '' -%}none
+      {%- elif f.rc | default(-1) == 0 and src in [log_volume_mapper_path, log_volume_lv_path] -%}adopted
+      {%- elif f.rc | default(-1) == 0 -%}foreign
+      {%- else -%}unknown
+      {%- endif -%}
+
+# Someone else's mount, or an unreadable answer, is a decision the role does not know about.
+- name: Stop when the mount state of {{ log_volume_path }} cannot be read, or is somebody else's
+  ansible.builtin.fail:
+    msg: >-
+      {{ inventory_hostname }}: {{ log_volume_path }} is
+      {{ ("mounted from something that is not this role's volume (" ~ (_lv_findmnt.stdout | default('') | trim) ~ ')')
+         if _lv_mount_state == 'foreign'
+         else ('in a state findmnt did not answer clearly (rc ' ~ (_lv_findmnt.rc | default('none') | string) ~ ', '
+               ~ (((_lv_findmnt.stderr | default('')) ~ ' ' ~ (_lv_findmnt.msg | default(''))) | trim | truncate(160)) ~ ')') }}.
+      Nothing was written. Whoever mounted it decided something this role does not know.
+  when: _lv_mount_state in ['foreign', 'unknown']

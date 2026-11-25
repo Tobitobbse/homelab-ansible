@@ -1,0 +1,30 @@
+# roles/common: base setup of an Ubuntu VM: disk growth, a data disk found by its stable id, sshd hardening with guards. See the role's README.md.
+---
+# Read-only. Compares the processes that hold port 22 with the main process of ssh.service.
+- name: Read who listens on port 22 and whom systemd tracks as sshd
+  ansible.builtin.shell: |
+    set -o pipefail
+    echo "main=$(systemctl show -p MainPID --value ssh.service)"
+    ss -ltnpH 'sport = :22' | grep -o 'pid=[0-9]*' | sort -u || true
+  args:
+    executable: /bin/bash
+  register: _ssh_listeners
+  check_mode: false
+  changed_when: false
+
+# A restart removes /run/sshd under a listener that systemd does not track, and the new daemon then cannot bind the port. Better to stop and say how to repair it.
+- name: Fail if port 22 is held by an sshd that systemd does not track
+  vars:
+    _main: "{{ (_ssh_listeners.stdout | regex_search('main=([0-9]+)', '\\1') or ['0']) | first }}"
+    _pids: "{{ _ssh_listeners.stdout | regex_findall('pid=([0-9]+)') | difference(['1']) }}"
+  ansible.builtin.assert:
+    that: _pids | difference([_main]) | length == 0
+    quiet: true
+    fail_msg: >-
+      Port 22 on {{ inventory_hostname }} is held by pid
+      {{ _pids | difference([_main]) | join(', ') }}, but systemd tracks
+      {{ _main }} as ssh.service's main process. Restarting sshd now would
+      remove /run/sshd under that listener and leave the new one unable to
+      bind. Established sessions survive the repair:
+      `sudo kill {{ _pids | difference([_main]) | join(' ') }} && sudo
+      systemctl restart ssh`, then run this again.

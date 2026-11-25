@@ -1,0 +1,62 @@
+# roles/shell_aliases: shell aliases for every interactive shell, proven in a real shell after the write. See the role's README.md.
+---
+
+- name: Deploy the shared shell aliases
+  ansible.builtin.copy:
+    src: "{{ shell_aliases_src }}"
+    dest: "{{ shell_aliases_dest }}"
+    owner: root
+    group: root
+    mode: "0644"
+
+# blockinfile with a marker is idempotent and only ever replaces its own block. The `[ -f ... ]` guard keeps shells working if the file is removed.
+- name: Source them from the system bashrc
+  ansible.builtin.blockinfile:
+    path: /etc/bash.bashrc
+    marker: "# {mark} ANSIBLE MANAGED — shared shell aliases"
+    block: |
+      [ -f {{ shell_aliases_dest }} ] && . {{ shell_aliases_dest }}
+    create: true
+    mode: "0644"
+
+# The expectation is parsed from the source file, so adding an alias needs no second edit.
+- name: Which aliases the repository file defines
+  ansible.builtin.set_fact:
+    _alias_expected: "{{ lookup('file', shell_aliases_src) | regex_findall('^alias\\s+([A-Za-z0-9_.-]+)=', multiline=True) }}"
+
+# `bash -ic alias` is the check that matters: an interactive shell reads the system bashrc exactly like a human login does.
+# It only reads, so it runs in --check too; the verdict is the assert below.
+- name: Ask an interactive shell which aliases it really has
+  ansible.builtin.command: bash -ic alias
+  register: _alias_probe
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+- name: Work out what is missing
+  ansible.builtin.set_fact:
+    _alias_missing: "{{ _alias_expected | difference(_alias_probe.stdout | regex_findall('^alias\\s+([A-Za-z0-9_.-]+)=', multiline=True)) }}"
+
+# Proof by behaviour instead of trust that the file was written. Skipped in check mode, where nothing was deployed.
+- name: Fail if a defined alias never reaches an interactive shell
+  ansible.builtin.assert:
+    that: _alias_missing | length == 0
+    fail_msg: >-
+      {{ inventory_hostname }} defines {{ _alias_expected | join(', ') }} in
+      {{ shell_aliases_dest }}, but an interactive shell does not know
+      {{ _alias_missing | join(', ') }}. The file was written; something is not
+      reading it. Look at /etc/bash.bashrc for the ANSIBLE MANAGED block, and
+      at whether this host's bash reads that file at all — Debian and Ubuntu do,
+      some minimal images ship a bash built without it.
+    success_msg: >-
+      {{ _alias_expected | length }} aliases usable in an interactive shell on
+      {{ inventory_hostname }}: {{ _alias_expected | join(', ') }}
+  when: not ansible_check_mode
+
+- name: Report in the dry run what could not be measured
+  ansible.builtin.debug:
+    msg: >-
+      Dry run: {{ shell_aliases_dest }} would carry
+      {{ _alias_expected | join(', ') }}. Whether an interactive shell picks
+      them up is only checked on a real run.
+  when: ansible_check_mode

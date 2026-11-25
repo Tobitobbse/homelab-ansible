@@ -1,0 +1,107 @@
+# roles/log_volume: remove the half-written archive directory of an interrupted adopt, and nothing else.
+---
+
+# Exactly the timestamp form adopt uses: sixteen characters, no path separators, no wildcards.
+- name: Gate 1 - the name must be one archive directory's timestamp
+  ansible.builtin.assert:
+    that:
+      - log_volume_discard_partial | string | length == 16
+      - log_volume_discard_partial | string is match('^[0-9]{8}T[0-9]{6}Z$')
+    quiet: true
+    fail_msg: >-
+      {{ inventory_hostname }}: discard_partial needs `-e log_volume_discard_partial=<YYYYMMDDTHHMMSSZ>`, the name of ONE directory
+      under {{ log_volume_path }}/{{ log_volume_archive_dir }} (the refusal of adopt prints it), got '{{ log_volume_discard_partial | string }}'.
+      Nothing was deleted.
+
+- name: Judge how {{ log_volume_path }} is mounted (stops on a foreign or unreadable state)
+  ansible.builtin.include_tasks: mount_state.yml
+
+- name: Gate 2 - the volume must be mounted
+  ansible.builtin.fail:
+    msg: >-
+      {{ inventory_hostname }}: {{ log_volume_path }} is not mounted from {{ log_volume_mapper_path }} (findmnt rc {{ _lv_findmnt.rc }},
+      state {{ _lv_mount_state }}). Nothing was deleted.
+  when: _lv_mount_state != 'adopted'
+
+- name: Gate 2 - as ext4 with the required options (tasks/mount_verify.yml)
+  ansible.builtin.include_tasks: mount_verify.yml
+
+- name: Look for the records of an archive, of a purge and of an attempt to purge
+  ansible.builtin.stat:
+    path: "{{ log_volume_state_dir }}/{{ item }}"
+  loop: [archived, purged, purge-started]
+  register: _lv_dp_records
+  check_mode: false
+
+# An archive with a record is the real one. This phase only removes the partial copy of an adopt that never
+# wrote a record.
+- name: Gate 3 - there is no record of an archive (so there is no purge to protect)
+  ansible.builtin.assert:
+    that:
+      - not (_lv_dp_records.results[0].stat.exists)
+      - not (_lv_dp_records.results[1].stat.exists)
+      - not (_lv_dp_records.results[2].stat.exists)
+    quiet: true
+    fail_msg: >-
+      {{ inventory_hostname }}: {{ log_volume_state_dir }} holds a record (archived: {{ _lv_dp_records.results[0].stat.exists }},
+      purged: {{ _lv_dp_records.results[1].stat.exists }}, purge-started: {{ _lv_dp_records.results[2].stat.exists }}). An archive that
+      was recorded is the real one; this phase removes only the partial copy of an adopt that never wrote its record. Nothing was deleted.
+
+# follow: false so a symlink cannot redirect the delete.
+- name: Look at the archive base and at the named directory (does not follow a link)
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: false
+  loop:
+    - "{{ log_volume_path }}/{{ log_volume_archive_dir }}"
+    - "{{ log_volume_path }}/{{ log_volume_archive_dir }}/{{ log_volume_discard_partial | string }}"
+  register: _lv_dp_dirs
+  check_mode: false
+
+# Deleting through a link would reach outside the archive.
+- name: Gate 4 - the named directory is a real directory, and neither it nor the base is a link
+  ansible.builtin.assert:
+    that:
+      - not (_lv_dp_dirs.results[0].stat.islnk | default(false))
+      - _lv_dp_dirs.results[1].stat.exists
+      - _lv_dp_dirs.results[1].stat.isdir | default(false)
+      - not (_lv_dp_dirs.results[1].stat.islnk | default(false))
+    quiet: true
+    fail_msg: >-
+      {{ inventory_hostname }}: {{ log_volume_path }}/{{ log_volume_archive_dir }}/{{ log_volume_discard_partial | string }} is not a real
+      directory (base exists: {{ _lv_dp_dirs.results[0].stat.exists }}, directory exists: {{ _lv_dp_dirs.results[1].stat.exists }}), or it
+      or its parent is a link. Nothing was deleted. Run `--tags adopt` to see the names it finds there.
+
+# -xdev: never cross onto another filesystem.
+- name: Delete the partial archive directory
+  ansible.builtin.command:
+    argv: [find, "{{ log_volume_path }}/{{ log_volume_archive_dir }}/{{ log_volume_discard_partial | string }}", -xdev, -delete]
+  changed_when: true
+  when: not ansible_check_mode
+
+- name: Read the directory back
+  ansible.builtin.stat:
+    path: "{{ log_volume_path }}/{{ log_volume_archive_dir }}/{{ log_volume_discard_partial | string }}"
+    follow: false
+  register: _lv_dp_after
+  check_mode: false
+  when: not ansible_check_mode
+
+# Read back after the delete.
+- name: The directory is gone and the base is still there
+  ansible.builtin.assert:
+    that:
+      - not (_lv_dp_after.stat.exists)
+    quiet: true
+    fail_msg: >-
+      {{ inventory_hostname }}: {{ log_volume_path }}/{{ log_volume_archive_dir }}/{{ log_volume_discard_partial | string }} is still there after
+      the delete. Look at it before anything else is run.
+  when: not ansible_check_mode
+
+- name: Say what a real run would do (check mode)
+  ansible.builtin.debug:
+    msg: >-
+      Check mode - discard_partial on {{ inventory_hostname }}: gates 1-4 read as passed; a real run would delete
+      {{ log_volume_path }}/{{ log_volume_archive_dir }}/{{ log_volume_discard_partial | string }} (the partial copy of an interrupted adopt;
+      the original is whole in the hidden old {{ log_volume_path }}).
+  when: ansible_check_mode

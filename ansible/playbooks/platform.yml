@@ -1,0 +1,140 @@
+# playbooks/platform.yml: the add-ons of a cluster, applied from the control node, one role per tag.
+#
+# Nothing here is installed ON a node. helm and kubectl are clients: they render manifests locally and
+# send finished objects to the Kubernetes API, so the cluster nodes need no extra tooling and the
+# cluster-admin credential lives on one machine only. That is why `hosts:` is the control node.
+#
+# Prerequisites the plays do not install: a working cluster (`kubectl get nodes` shows the nodes
+# Ready), an ingress controller (RKE2 ships one; do not add a second), and cert-manager if you let
+# Rancher use a certificate it requests.
+#
+# Order is load-bearing: storage before the applications that claim it; the PostgreSQL operator before
+# anything applies a `Cluster` object, or kubectl answers "no matches for kind Cluster", which reads like
+# a typo; the recommender before any VerticalPodAutoscaler object; Rancher last, on its own cluster.
+#
+#   ansible-playbook playbooks/platform.yml --check --diff
+#   ansible-playbook playbooks/platform.yml --tags longhorn
+#   ansible-playbook playbooks/platform.yml --tags workload              # everything but Rancher
+#   ansible-playbook playbooks/platform.yml --tags loki -e loki_enabled=true
+
+# Play 1: the workload cluster.
+- name: Platform components on the workload cluster
+  hosts: control
+  become: false
+
+  vars:
+    target_kubeconfig: "{{ kubeconfig_path }}"
+    # The same cluster as a name. Rendered files go to <helm_values_dir>/<target_cluster>/, so the
+    # two plays do not overwrite each other's copy. It travels with target_kubeconfig; the roles
+    # assert that the two agree (cluster_kubeconfigs maps one to the other).
+    target_cluster: main
+
+  pre_tasks:
+    # Fail fast and clearly if a prerequisite is missing. Without these checks the first symptom
+    # would be a helm error about a refused connection, which sends you looking in the wrong place.
+    - name: Check that the kubeconfig exists
+      ansible.builtin.stat:
+        path: "{{ target_kubeconfig | expanduser }}"
+      register: _kubeconfig_stat
+      tags: always
+
+    - name: Explain if it does not
+      ansible.builtin.assert:
+        that: _kubeconfig_stat.stat.exists
+        fail_msg: >-
+          {{ target_kubeconfig }} is missing. It is written by
+          playbooks/rke2.yml. Run that first and make sure
+          `kubectl get nodes` works.
+      tags: always
+
+    # Read-only, so it also runs in --check: the dry run then reports on a real answer.
+    - name: Check that the cluster answers
+      ansible.builtin.command: "{{ kubectl_bin | expanduser }} get --raw=/readyz"
+      environment:
+        KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+      register: _api
+      check_mode: false
+      changed_when: false
+      tags: always
+
+    - name: Report the endpoint in use
+      ansible.builtin.debug:
+        msg: "workload cluster reachable via {{ k8s_api_host }} — /readyz says {{ _api.stdout | trim }}"
+      tags: always
+
+  roles:
+
+    # Storage before applications: a StorageClass that appears after the claim is a detour.
+    - role: longhorn
+      tags: [platform, workload, longhorn]
+
+    # The operator and its CRD must exist before any `Cluster` object is applied.
+    - role: cloudnative_pg
+      tags: [platform, workload, cloudnative-pg]
+
+    # The recommender and its CRD, for the same reason; it reads usage from the metrics API.
+    - role: vertical_pod_autoscaler
+      tags: [platform, workload, vpa]
+
+    # Opt-in: the namespace and StorageClass it asks for are created outside the role.
+    - role: loki
+      tags: [platform, workload, loki]
+      when: loki_enabled | default(false) | bool
+
+# Play 2: a separate play rather than a separate playbook, so one command can build everything.
+# It depends on nothing in play 1. Rancher can run on the workload cluster or, as an option, on a
+# small cluster of its own that stays reachable while the workload cluster is down.
+- name: Rancher on its own cluster
+  hosts: control
+  become: false
+
+  vars:
+    target_kubeconfig: "{{ rancher_kubeconfig_path }}"
+    # Its own subdirectory under helm_values_dir; see play 1.
+    target_cluster: management
+
+  pre_tasks:
+    - name: Check that the Rancher cluster's kubeconfig exists
+      ansible.builtin.stat:
+        path: "{{ target_kubeconfig | expanduser }}"
+      register: _rancher_kubeconfig_stat
+      tags: always
+
+    - name: Explain if it does not
+      ansible.builtin.assert:
+        that: _rancher_kubeconfig_stat.stat.exists
+        fail_msg: >-
+          {{ target_kubeconfig }} is missing. Point it at the management
+          cluster's kubeconfig.
+      tags: always
+
+  roles:
+
+    # Needs cert-manager on this cluster when rancher_tls_source asks for a requested certificate.
+    - role: rancher
+      tags: [platform, rancher]
+
+  post_tasks:
+    # After Rancher exists, hence post_tasks. A loop over rancher_import_targets makes attaching a
+    # further cluster a variable change, not a second role: include_role inside a loop runs the
+    # whole role once per item.
+    #
+    # `apply:` is load-bearing. A dynamic include does not pass its tags to the tasks it includes:
+    # the tags on the include decide only whether the INCLUDE runs, and `--tags import` would
+    # filter out every task inside it. The run would report "included: rancher_import" and do
+    # nothing. `apply:` stamps the tags onto the included tasks; both are needed. Use it only when
+    # the included tasks carry no tags of their own, as here: otherwise `apply` stamps every listed
+    # tag onto every task and those tags stop selecting anything.
+    - name: Attach clusters to Rancher
+      ansible.builtin.include_role:
+        name: rancher_import
+        apply:
+          tags: [platform, rancher, import]
+      vars:
+        rancher_import_name: "{{ item.name }}"
+        rancher_import_kubeconfig: "{{ item.kubeconfig }}"
+      loop: "{{ rancher_import_targets }}"
+      loop_control:
+        # Without a label Ansible prints the whole dictionary as the item name on every task.
+        label: "{{ item.name }}"
+      tags: [platform, rancher, import]

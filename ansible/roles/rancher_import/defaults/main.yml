@@ -1,0 +1,18 @@
+# roles/rancher_import: attaching a downstream cluster to Rancher. See the role's README.md.
+
+# The cluster's name in Rancher. Required: set per call (the loop item in the playbook).
+rancher_import_name: ""
+
+# Path to the kubeconfig of the cluster being attached. Required.
+rancher_import_kubeconfig: ""
+
+# Where the Rancher API answers. rancher_admin_user and rancher_admin_password come from the
+# inventory and a vault file.
+rancher_url: "https://{{ rancher_hostname }}"
+
+# Leave this on. If Rancher uses a private CA, trust that CA on the control node instead of
+# turning verification off.
+rancher_validate_certs: true
+
+# Seconds to wait for Rancher to report the cluster as active.
+rancher_import_timeout: 600

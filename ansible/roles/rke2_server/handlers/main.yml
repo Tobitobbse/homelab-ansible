@@ -1,0 +1,6 @@
+# roles/rke2_server: RKE2 control-plane nodes: the first one bootstraps, further ones join one at a time. See the role's README.md.
+# Restarted at most once per run, after the configuration is in place.
+- name: Restart rke2-server
+  ansible.builtin.service:
+    name: rke2-server
+    state: restarted

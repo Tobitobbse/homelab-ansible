@@ -1,0 +1,218 @@
+# roles/host_firewall: an nftables input allowlist that cannot lock out the SSH session applying it. See the role's README.md.
+---
+
+# An input chain with policy drop also drops traffic between pods and the host that the proxy and the network plugin depend on.
+- name: Refuse to run on a Kubernetes node
+  ansible.builtin.assert:
+    that: >-
+      inventory_hostname not in
+      (groups['rke2_cluster'] | default([]))
+    fail_msg: >-
+      {{ inventory_hostname }} is a Kubernetes node. roles/host_firewall's input
+      policy drop would also drop pod-to-host and Canal traffic that kube-proxy
+      and the CNI rely on. Do not add this role to a cluster playbook.
+    quiet: true
+
+- name: Install nftables
+  ansible.builtin.apt:
+    name: nftables
+    state: present
+
+# Two rule managers on one host make every dropped packet ambiguous. The role refuses instead of choosing.
+- name: Read whether ufw is active
+  ansible.builtin.command: ufw status
+  register: _fw_ufw
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+- name: Refuse to run next to an active ufw
+  ansible.builtin.assert:
+    that: "'Status: active' not in _fw_ufw.stdout"
+    fail_msg: >-
+      ufw is active on {{ inventory_hostname }}. This role manages the host's
+      input rules in the nftables table inet host_firewall; two rule sets on
+      one host make every drop ambiguous. Find out who enabled ufw and why,
+      then `ufw disable` as a decision — not as a side effect of this role.
+    quiet: true
+
+- name: Read whether Debian's nftables.service is enabled
+  ansible.builtin.command: systemctl is-enabled nftables.service
+  register: _fw_nftsvc
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+# The distribution's service loads /etc/nftables.conf and flushes the ruleset; this role loads its own table from its own unit.
+- name: Disable nftables.service, whose boot-time flush would wipe this table
+  ansible.builtin.systemd_service:
+    name: nftables.service
+    enabled: false
+  when: _fw_nftsvc.stdout | trim == 'enabled'
+
+# An empty source list cannot be expressed in nft and would be a port nobody can reach; a missing SSH entry would lock the host.
+- name: Check that every entry of host_firewall_allow is complete
+  ansible.builtin.assert:
+    that:
+      - host_firewall_allow | length > 0
+      - host_firewall_allow | selectattr('port', 'equalto', 22) | list | length == 1
+      - host_firewall_allow | rejectattr('name', 'match', '^[a-z][a-z0-9_]*$') | list | length == 0
+      - host_firewall_allow | rejectattr('sources', 'defined') | list | length == 0
+      - host_firewall_allow | map(attribute='sources') | map('length') | min > 0
+    fail_msg: >-
+      host_firewall_allow for {{ inventory_hostname }} must name exactly one
+      entry for port 22, every entry needs a name of [a-z0-9_] and at least one
+      source address. An entry with no sources would be a port nobody can
+      reach — and nft refuses an empty set literal anyway.
+    quiet: true
+
+# SSH_CONNECTION is set by sshd for the connection Ansible uses, so this is the address the target sees.
+- name: Read the address this run's SSH connection arrives from
+  ansible.builtin.shell: printf '%s' "${SSH_CONNECTION%% *}"
+  become: false
+  register: _fw_client
+  check_mode: false
+  changed_when: false
+
+# The cheapest lockout check there is: if the address this run connects from is not allowed on port 22, loading the ruleset would cut the connection the play is running on.
+- name: Refuse a ruleset that would not let this run back in
+  ansible.builtin.assert:
+    that:
+      - _fw_client.stdout | length > 0
+      - >-
+        _fw_client.stdout in (host_firewall_allow | selectattr('port', 'equalto', 22)
+        | map(attribute='sources') | flatten)
+    fail_msg: >-
+      This run reaches {{ inventory_hostname }} from
+      "{{ '<hidden>' if (host_firewall_hide_addresses | bool) else (_fw_client.stdout | default('')) }}", and the new ruleset lets port 22
+      in only from
+      {{ '<hidden>' if (host_firewall_hide_addresses | bool) else (host_firewall_allow | selectattr('port', 'equalto', 22) | map(attribute='sources') | flatten | join(', ')) }}.
+      Loading it would cut the connection this play runs on.
+      {{ host_firewall_failure_advice if (host_firewall_failure_advice | length > 0) else "Either the control node's address in the inventory (node_ip) is wrong, or the connection arrives through a NAT nobody planned — find out which before adding an address to the list." }}
+    success_msg: "SSH arrives from {{ '<hidden>' if (host_firewall_hide_addresses | bool) else _fw_client.stdout }}, which the ruleset allows."
+    quiet: true
+
+# nft -c parses and checks the rules but changes nothing. It runs in --check as well.
+- name: Check the rendered ruleset with the kernel, without loading it
+  ansible.builtin.command:
+    cmd: nft -c -f -
+    stdin: "{{ lookup('ansible.builtin.template', 'host-firewall.nft.j2') }}"
+  check_mode: false
+  changed_when: false
+
+- name: Create /etc/host-firewall
+  ansible.builtin.file:
+    path: /etc/host-firewall
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+# The candidate is written next to the live ruleset, not over it. validate: nft -c rejects a broken file before it lands.
+- name: Write the candidate ruleset
+  ansible.builtin.template:
+    src: host-firewall.nft.j2
+    dest: /etc/host-firewall/ruleset.nft.candidate
+    owner: root
+    group: root
+    mode: "0640"
+    validate: nft -c -f %s
+  diff: "{{ not (host_firewall_hide_addresses | bool) }}"
+  register: _fw_candidate
+
+- name: Install the rollback script
+  ansible.builtin.copy:
+    src: host-firewall-rollback
+    dest: /usr/local/sbin/host-firewall-rollback
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Install the systemd unit
+  ansible.builtin.template:
+    src: host-firewall.service.j2
+    dest: /etc/systemd/system/host-firewall.service
+    owner: root
+    group: root
+    mode: "0644"
+  diff: "{{ not (host_firewall_hide_addresses | bool) }}"
+  register: _fw_unit
+
+# Only a difference, an inactive unit or a changed unit file leads to a load. An unchanged host is not touched, so the rollback timer never arms for nothing.
+- name: Compare the candidate with the ruleset in force
+  ansible.builtin.command: cmp -s /etc/host-firewall/ruleset.nft.candidate /etc/host-firewall/ruleset.nft
+  register: _fw_cmp
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+- name: Read whether the unit is active and enabled
+  ansible.builtin.command: systemctl is-active host-firewall.service
+  register: _fw_active
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+- name: Decide whether a ruleset has to be loaded
+  ansible.builtin.set_fact:
+    _fw_apply: "{{ _fw_cmp.rc != 0 or _fw_active.stdout != 'active' or _fw_unit is changed }}"
+
+- name: Report what a real run would do
+  ansible.builtin.debug:
+    msg: >-
+      Check mode — {{ 'a CHANGED ruleset would be loaded behind the rollback guard'
+      if (_fw_candidate is changed or _fw_apply | bool) else 'the ruleset in force already matches' }}.
+  when: ansible_check_mode
+
+# The risky part, in its own file: apply.yml arms a timer, loads, opens a NEW connection and only then disarms the timer.
+- name: Load the ruleset behind a rollback timer
+  ansible.builtin.include_tasks: apply.yml
+  when:
+    - _fw_apply | bool
+    - not ansible_check_mode
+
+# The check that matters is the kernel's table, not the file or the unit state.
+- name: Read the loaded input chain back from the kernel
+  ansible.builtin.command: nft list table inet host_firewall
+  register: _fw_loaded
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+- name: Read whether the unit is enabled
+  ansible.builtin.command: systemctl is-enabled host-firewall.service
+  register: _fw_enabled
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+# Policy drop is in force, the unit starts at boot, and every configured service appears in the chain.
+- name: Fail unless the kernel holds the ruleset this role wrote
+  ansible.builtin.assert:
+    that:
+      - _fw_loaded.rc == 0
+      - "'policy drop;' in _fw_loaded.stdout"
+      - _fw_enabled.stdout == 'enabled'
+      - >-
+        host_firewall_allow | map(attribute='name')
+        | reject('in', _fw_loaded.stdout | regex_findall('@([a-z0-9_]+)_v4 '))
+        | list | length == 0
+    fail_msg: >-
+      {{ inventory_hostname }}: the kernel does not hold the expected ruleset —
+      table present: {{ _fw_loaded.rc == 0 }}, unit enabled:
+      "{{ _fw_enabled.stdout }}", services in the chain:
+      {{ _fw_loaded.stdout | default('') | regex_findall('@([a-z0-9_]+)_v4 ') | join(', ') or 'none' }}
+      (wanted {{ host_firewall_allow | map(attribute='name') | join(', ') }}).
+      {{ host_firewall_failure_advice }}
+    success_msg: >-
+      {{ inventory_hostname }}: input policy drop, allowed:
+      {{ host_firewall_allow | map(attribute='name') | join(', ') }}.
+  when: not ansible_check_mode
+
+- name: Report the loaded state in check mode instead of asserting
+  ansible.builtin.debug:
+    msg: >-
+      Check mode — table inet host_firewall
+      {{ 'is loaded' if _fw_loaded.rc == 0 else 'is not loaded yet' }},
+      unit {{ _fw_enabled.stdout | default('unknown') }}.
+  when: ansible_check_mode

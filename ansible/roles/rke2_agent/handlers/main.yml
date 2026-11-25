@@ -1,0 +1,6 @@
+# roles/rke2_agent: RKE2 worker nodes joining through a fixed registration address. See the role's README.md.
+# Restarted at most once per run, after the configuration is in place.
+- name: Restart rke2-agent
+  ansible.builtin.service:
+    name: rke2-agent
+    state: restarted

@@ -1,0 +1,229 @@
+# roles/log_volume phase 3, adopt. After the reboot: verify the mount, archive the old /var/log that
+# the mount hides (proved by digest), and write a metric file. Deletes nothing.
+---
+
+- name: Judge how {{ log_volume_path }} is mounted (stops on a foreign or unreadable state)
+  ansible.builtin.include_tasks: mount_state.yml
+
+# If the boot did not mount the volume, the system is logging to the root disk. Nothing is written.
+- name: Stop when the volume is not mounted
+  ansible.builtin.fail:
+    msg: >-
+      {{ inventory_hostname }}: {{ log_volume_path }} is not mounted from {{ log_volume_mapper_path }}
+      (findmnt rc {{ _lv_findmnt.rc }}, state {{ _lv_mount_state }}). The boot did not mount the volume, or
+      activate has not run with log_volume_reboot. The system logs to the root filesystem. Nothing was written (the
+      marker for the log-volume alert is written only after a verified mount). Look: systemctl status
+      var-log.mount; journalctl -b -u var-log.mount; lsblk -o NAME,SERIAL,MOUNTPOINT; grep {{ log_volume_path }} /etc/fstab.
+  when: _lv_mount_state != 'adopted'
+
+# The mount must show ext4 and the required options.
+- name: Read filesystem and options back (tasks/mount_verify.yml)
+  ansible.builtin.include_tasks: mount_verify.yml
+
+# An `archived` record means a verified archive exists; adopt then skips straight to the metric.
+- name: Look for the record of an archive
+  ansible.builtin.stat:
+    path: "{{ log_volume_state_dir }}/archived"
+  register: _lv_archived
+
+- name: Look for an archive directory that has no record (an interrupted run)
+  ansible.builtin.stat:
+    path: "{{ log_volume_path }}/{{ log_volume_archive_dir }}"
+  register: _lv_archive_base
+  when: not (_lv_archived.stat.exists | default(false))
+
+- name: List what an interrupted run left in it (only reads)
+  ansible.builtin.command:
+    argv: [find, "{{ log_volume_path }}/{{ log_volume_archive_dir }}", -mindepth, "1", -maxdepth, "1", -printf, '%f\n']
+  register: _lv_archive_left
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when:
+    - not (_lv_archived.stat.exists | default(false))
+    - _lv_archive_base.stat.exists | default(false)
+
+# An archive directory without a record is the trace of an adopt that stopped while copying. The role
+# will not guess what is in it, and it points to the one phase that may remove it.
+- name: Stop when an interrupted run left a half-written archive (nothing is deleted)
+  ansible.builtin.assert:
+    that:
+      - _lv_archive_left.rc == 0
+      - _lv_archive_left.stdout_lines | length == 0
+    quiet: true
+    fail_msg: >-
+      {{ inventory_hostname }}: {{ log_volume_path }}/{{ log_volume_archive_dir }} is not empty or could not be listed
+      ({{ _lv_archive_left.stdout_lines | default([]) | join(', ') }}; find rc {{ _lv_archive_left.rc | default('?') }}
+      {{ _lv_archive_left.stderr | default('') | trim | truncate(160) }}) and there is no `archived` record. An adopt that was interrupted
+      while it copied leaves exactly this. Nothing was written and nothing deleted; the hidden old {{ log_volume_path }}
+      is untouched. Look at the entries: if they are the partial copy of the interrupted run, remove exactly that
+      directory with the phase made for it (`--tags discard_partial -e log_volume_discard_partial=<the entry's name>`, which
+      refuses anything that is not a timestamp directory of this role; the original is still whole in the hidden directory)
+      and run `--tags adopt` again; if you do not know what they are, ask before removing anything.
+  when:
+    - not (_lv_archived.stat.exists | default(false))
+    - _lv_archive_base.stat.exists | default(false)
+
+# In a block with an `always`: the bind mount is released on every path.
+- name: Archive the hidden old {{ log_volume_path }}
+  when:
+    - not (_lv_archived.stat.exists | default(false))
+    - not ansible_check_mode
+  block:
+    - name: Reach the hidden directory and prove it is the root filesystem's (tasks/hidden_open.yml)
+      ansible.builtin.include_tasks: hidden_open.yml
+
+    - name: Measure the hidden directory
+      ansible.builtin.command:
+        argv: [du, --summarize, --one-file-system, --bytes, "{{ _lv_hidden }}"]
+      register: _lv_old_du
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Read the free space of the volume
+      ansible.builtin.command:
+        argv: [df, --output=avail, -B1, "{{ log_volume_path }}"]
+      register: _lv_df
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # Free space on the volume against the old directory's size plus the margin, read before the copy.
+    - name: Stop when the archive would not fit
+      ansible.builtin.assert:
+        that:
+          - _lv_old_du.rc in [0, 1]
+          - (_lv_old_du.stdout | default('') | trim).split() | first is match('^[0-9]+$')
+          - _lv_df.rc == 0
+          - _lv_df.stdout_lines | length == 2
+          - _lv_df.stdout_lines[1] | trim is match('^[0-9]+$')
+          - (_lv_df.stdout_lines[1] | trim | int) >= (_lv_old_du.stdout | trim).split() | first | int + (log_volume_headroom_bytes | int)
+        quiet: true
+        fail_msg: >-
+          {{ inventory_hostname }}: the archive of the old {{ log_volume_path }} ({{ (_lv_old_du.stdout | default('?') | trim).split() | first }}
+          bytes, du rc {{ _lv_old_du.rc }}) plus {{ log_volume_headroom_bytes }} does not fit into the {{ _lv_df.stdout_lines[1] | default('?') | trim }}
+          bytes free on the volume (df rc {{ _lv_df.rc }}). Nothing was archived; the old directory is untouched.
+          Free space on the volume or enlarge the log disk, then run `--tags adopt` again.
+
+    # UTC timestamp as the directory name, in a form the later phases can match exactly.
+    - name: Read the time (the archive's name)
+      ansible.builtin.command:
+        argv: [date, -u, "+%Y%m%dT%H%M%SZ"]
+      register: _lv_ts
+      changed_when: false
+      check_mode: false
+
+    - name: Make the archive directory
+      ansible.builtin.file:
+        path: "{{ log_volume_path }}/{{ log_volume_archive_dir }}/{{ _lv_ts.stdout | trim }}"
+        state: directory
+        owner: "{{ log_volume_owner }}"
+        group: "{{ log_volume_group }}"
+        mode: "0700"
+
+    # -aHAXx and --numeric-ids keep ownership, links, ACLs and attributes exactly.
+    - name: Copy the hidden directory into the archive
+      ansible.builtin.command:
+        argv:
+          - rsync
+          - -aHAXx
+          - --numeric-ids
+          - "{{ _lv_hidden }}/"
+          - "{{ log_volume_path }}/{{ log_volume_archive_dir }}/{{ _lv_ts.stdout | trim }}/"
+      changed_when: true
+
+    # tree_digest.py hashes names, modes, owners, link targets and file content, in sorted order.
+    - name: Digest of the hidden directory
+      ansible.builtin.command:
+        argv: [python3, -I, "{{ log_volume_scratch_dir }}/tree_digest.py", "{{ _lv_hidden }}"]
+      register: _lv_dig_old
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Digest of the archive
+      ansible.builtin.command:
+        argv: [python3, -I, "{{ log_volume_scratch_dir }}/tree_digest.py", "{{ log_volume_path }}/{{ log_volume_archive_dir }}/{{ _lv_ts.stdout | trim }}"]
+      register: _lv_dig_new
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # The record is written only after the two digests are identical, so purge can rely on it.
+    - name: The archive must equal what it archives
+      ansible.builtin.assert:
+        that:
+          - _lv_dig_old.rc == 0
+          - _lv_dig_new.rc == 0
+          - _lv_dig_old.stdout | trim is match('^sha256=[0-9a-f]{64} files=[0-9]+ bytes=[0-9]+$')
+          - _lv_dig_old.stdout | trim == _lv_dig_new.stdout | trim
+        quiet: true
+        fail_msg: >-
+          {{ inventory_hostname }}: the archive {{ log_volume_path }}/{{ log_volume_archive_dir }}/{{ _lv_ts.stdout | trim }} does not
+          equal the hidden directory. old: rc {{ _lv_dig_old.rc }} {{ _lv_dig_old.stdout | default('') | trim }} {{ _lv_dig_old.stderr | default('') | trim | truncate(160) }};
+          archive: rc {{ _lv_dig_new.rc }} {{ _lv_dig_new.stdout | default('') | trim }} {{ _lv_dig_new.stderr | default('') | trim | truncate(160) }}.
+          The old directory is untouched and no `archived` record was written, so purge refuses.
+
+    - name: Make the state directory
+      ansible.builtin.file:
+        path: "{{ log_volume_state_dir }}"
+        state: directory
+        owner: "{{ log_volume_owner }}"
+        group: "{{ log_volume_group }}"
+        mode: "0755"
+
+    # Three lines: when, where, and the digest. Purge compares a fresh digest with this one.
+    - name: Record the archive (purge compares against it)
+      ansible.builtin.copy:
+        dest: "{{ log_volume_state_dir }}/archived"
+        owner: "{{ log_volume_owner }}"
+        group: "{{ log_volume_group }}"
+        mode: "0644"
+        content: |
+          archived {{ _lv_ts.stdout | trim }}
+          path {{ log_volume_path }}/{{ log_volume_archive_dir }}/{{ _lv_ts.stdout | trim }}
+          {{ _lv_dig_old.stdout | trim }}
+
+  always:
+    - name: Let go of the bind mount (tasks/hidden_close.yml)
+      ansible.builtin.include_tasks: hidden_close.yml
+
+- name: Say what a real run would do (check mode)
+  ansible.builtin.debug:
+    msg: >-
+      Check mode - adopt on {{ inventory_hostname }}: the mount reads
+      '{{ _lv_findmnt.stdout | default('') | trim }}'; a real run would
+      {{ 'skip the archive (record present)' if (_lv_archived.stat.exists | default(false))
+         else 'archive the hidden old ' ~ log_volume_path ~ ' onto the volume and compare it by digest' }},
+      then write {{ log_volume_marker_file }}.
+  when: ansible_check_mode
+
+# The metric is written only if the collector directory exists; otherwise the run says so.
+- name: Look for node_exporter's textfile directory
+  ansible.builtin.stat:
+    path: "{{ log_volume_textfile_dir }}"
+  register: _lv_textfile_dir
+
+# A gauge that says this host's log path was verified to be its own volume. An alert can then fire
+# when a host that had the marker later stops showing the mount.
+- name: Write the marker an alert on a missing log volume compares against
+  ansible.builtin.copy:
+    dest: "{{ log_volume_marker_file }}"
+    owner: "{{ log_volume_owner }}"
+    group: "{{ log_volume_group }}"
+    mode: "0644"
+    content: |
+      # HELP node_log_volume_adopted 1 when roles/log_volume (adopt) verified this host's /var/log is its own volume.
+      # TYPE node_log_volume_adopted gauge
+      node_log_volume_adopted 1
+  when: _lv_textfile_dir.stat.exists | default(false)
+
+# Visible, not silent: without the marker nothing can watch this host.
+- name: Say so when there is nowhere to put the marker
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }}: {{ log_volume_textfile_dir }} does not exist (node_exporter's textfile collector is not set up
+      here), so the marker was NOT written and no alert can watch this host. Run roles/node_exporter, then
+      `--tags adopt` again.
+  when: not (_lv_textfile_dir.stat.exists | default(false))

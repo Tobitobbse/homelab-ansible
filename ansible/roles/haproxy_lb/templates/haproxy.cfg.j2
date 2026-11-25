@@ -1,0 +1,97 @@
+#jinja2: trim_blocks: True, lstrip_blocks: True
+# HAProxy configuration, rendered by Ansible. TCP mode throughout: TLS is passed through untouched.
+
+global
+    log /dev/log local0
+    log /dev/log local1 notice
+    chroot /var/lib/haproxy
+    stats socket /run/haproxy/admin.sock mode 660 level admin
+    stats timeout 30s
+    user haproxy
+    group haproxy
+    daemon
+    # Global limits. The load balancer only forwards, so the default is ample.
+    maxconn {{ haproxy_maxconn | default(3000) }}
+
+defaults
+    log     global
+    mode    tcp
+    option  tcplog
+    option  dontlognull
+    retries 3
+    timeout connect {{ haproxy_timeout_connect }}
+    timeout client  {{ haproxy_timeout_client }}
+    timeout server  {{ haproxy_timeout_server }}
+
+{% if haproxy_stats_enabled %}
+# Read-only stats page and the Prometheus endpoint (/metrics) on one port. It is served over TLS
+# only if a certificate file exists on the machine; until then plain http.
+listen stats
+{% if _haproxy_stats_cert.stat.exists | default(false) %}
+    bind {{ haproxy_stats_bind_address | default('127.0.0.1') }}:{{ haproxy_stats_port }} ssl crt {{ haproxy_stats_tls_cert }}
+{% else %}
+    bind {{ haproxy_stats_bind_address | default('127.0.0.1') }}:{{ haproxy_stats_port }}
+{% endif %}
+    mode http
+    stats enable
+{% if haproxy_stats_auth | default('') | length > 0 %}
+    stats auth {{ haproxy_stats_auth }}
+{% endif %}
+    stats uri /
+    stats refresh 30s
+    stats show-node
+
+    http-request use-service prometheus-exporter if { path /metrics }
+{% endif %}
+
+# Kubernetes API. `ssl-hello-chk` verifies that something answers a TLS handshake; it does not
+# prove the API server is ready.
+frontend k8s_api
+    bind *:6443
+    default_backend k8s_api
+
+backend k8s_api
+    option ssl-hello-chk
+    balance roundrobin
+{% for host in groups[haproxy_api_backend_group] %}
+    server {{ host.split('.')[0] }} {{ hostvars[host].node_ip }}:6443 check inter 2s rise 2 fall 3
+{% endfor %}
+
+# RKE2's supervisor port, used by nodes joining the cluster.
+frontend rke2_supervisor
+    bind *:9345
+    default_backend rke2_supervisor
+
+backend rke2_supervisor
+    option ssl-hello-chk
+    balance roundrobin
+{% for host in groups[haproxy_api_backend_group] %}
+    server {{ host.split('.')[0] }} {{ hostvars[host].node_ip }}:9345 check inter 2s rise 2 fall 3
+{% endfor %}
+
+# Ingress: HTTP health check, any 2xx to 5xx answer counts as alive (the ingress controller
+# answers "not found" for an unknown host, which still proves it is serving). TLS is not verified in the
+# check: the backend certificate is the cluster's concern.
+frontend ingress_http
+    bind *:80
+    default_backend ingress_http
+
+backend ingress_http
+    option httpchk GET /
+    http-check expect rstatus ^[2345]
+    balance roundrobin
+{% for host in groups[haproxy_ingress_backend_group] %}
+    server {{ host.split('.')[0] }} {{ hostvars[host].node_ip }}:80 check inter 2s rise 2 fall 3
+{% endfor %}
+
+frontend ingress_https
+    bind *:443
+    default_backend ingress_https
+
+backend ingress_https
+    option httpchk GET /
+    http-check expect rstatus ^[2345]
+    balance roundrobin
+{% for host in groups[haproxy_ingress_backend_group] %}
+    server {{ host.split('.')[0] }} {{ hostvars[host].node_ip }}:443 check check-ssl verify none inter 2s rise 2 fall 3
+{% endfor %}

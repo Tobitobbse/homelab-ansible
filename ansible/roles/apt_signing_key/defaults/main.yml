@@ -1,0 +1,30 @@
+# roles/apt_signing_key defaults. Every input of the role; the caller sets them through `vars:` of an
+# import_role, so an empty value here means "not given" and the role's first task refuses it.
+---
+
+# Where the managed host fetches the key from (https only). Set exactly one of _url and _src.
+apt_signing_key_url: ""
+
+# A key file on the control node, for a key kept in the repository. Set exactly one of _url and _src.
+apt_signing_key_src: ""
+
+# The pin: the full 40-digit fingerprint of the one primary key that is allowed, in capitals.
+# A short key ID or a lower-case value can never equal what gpg prints.
+apt_signing_key_fingerprint: ""
+
+# Where the verified keyring is installed. A repository entry then names it in Signed-By, so the
+# key vouches for that one repository and not for everything apt knows.
+apt_signing_key_dest: ""
+
+# true converts an ASCII-armoured key to a binary keyring (.gpg); false installs the armoured file
+# as it is (.asc). Use the form the repository entry's Signed-By expects.
+apt_signing_key_dearmor: false
+
+# Only used in the failure message: names where the key came from.
+apt_signing_key_origin: >-
+  {{ apt_signing_key_src if (apt_signing_key_src | length > 0) else apt_signing_key_url }}
+
+# Human name of the vendor, used in task names and messages.
+apt_signing_key_label: ""
+# Where the pin lives, so the failure message can tell the operator which line to update.
+apt_signing_key_pin_location: ""

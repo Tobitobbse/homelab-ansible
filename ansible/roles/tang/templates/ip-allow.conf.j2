@@ -1,0 +1,6 @@
+# Source allowlist for tangd, managed by Ansible (roles/tang). Rendered for the socket and for
+# every per-connection service, because an Accept=yes socket hands each connection to its own
+# tangd@ instance and IPAddress* acts on the cgroup the traffic is accounted to.
+[{{ _section }}]
+IPAddressDeny=any
+IPAddressAllow={{ tang_allowed_sources | join(' ') }}

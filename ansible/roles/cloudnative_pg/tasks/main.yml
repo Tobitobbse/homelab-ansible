@@ -1,0 +1,84 @@
+# roles/cloudnative_pg: the CloudNativePG operator through helm_release. See the role's README.md.
+
+# One play variable names the cluster, one names its credentials; they must agree.
+- name: Check that target_cluster and target_kubeconfig name the same cluster
+  ansible.builtin.assert:
+    that:
+      - target_cluster in cluster_kubeconfigs
+      - (cluster_kubeconfigs[target_cluster] | expanduser) == (target_kubeconfig | expanduser)
+    fail_msg: >-
+      target_cluster is "{{ target_cluster }}" but target_kubeconfig is
+      {{ target_kubeconfig }}. Set both in the play's vars block: rendered
+      files go to {{ helm_values_dir }}/<target_cluster>, and a mismatch would
+      file one cluster's manifests under another cluster's name.
+    quiet: true
+
+- name: Ensure the rendered-values directory exists
+  ansible.builtin.file:
+    path: "{{ helm_values_cluster_dir }}"
+    state: directory
+    mode: "0700"
+
+# Rendered outside the repository, mode 0600; the helm role diffs it against the release.
+- name: Render CloudNativePG values
+  ansible.builtin.template:
+    src: values.yaml.j2
+    dest: "{{ helm_values_cluster_dir }}/cloudnative-pg.yaml"
+    mode: "0600"
+  register: _cnpg_values
+
+# The operator only. The databases are `Cluster` objects you apply afterwards.
+- name: Install CloudNativePG
+  ansible.builtin.include_role:
+    name: helm_release
+  vars:
+    helm_release_name: cloudnative-pg
+    helm_release_chart: cloudnative-pg
+    helm_release_repo: https://cloudnative-pg.github.io/charts
+    helm_release_version: "{{ cloudnative_pg_chart_version }}"
+    helm_release_namespace: "{{ cloudnative_pg_namespace }}"
+    helm_release_values_file: "{{ helm_values_cluster_dir }}/cloudnative-pg.yaml"
+    helm_release_values_rendered_changed: "{{ _cnpg_values is changed }}"
+
+# The operator serves a webhook for the Cluster kind; objects applied before it is up fail.
+- name: Wait for the operator Deployment to become available
+  ansible.builtin.command: >
+    {{ kubectl_bin | expanduser }} -n {{ cloudnative_pg_namespace }}
+    wait --for=condition=Available deployment/cloudnative-pg --timeout=180s
+  environment:
+    KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+  changed_when: false
+
+# A CRD that was applied is not necessarily Established yet. Read-only, so it runs in --check.
+- name: Ask the API server whether it serves postgresql.cnpg.io/v1 Clusters
+  ansible.builtin.command: >
+    {{ kubectl_bin | expanduser }} get crd clusters.postgresql.cnpg.io
+    -o jsonpath={.status.conditions[?(@.type=="Established")].status}
+  environment:
+    KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+  register: _cnpg_crd
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+- name: Report the CRD state in a dry run
+  ansible.builtin.debug:
+    msg: >-
+      clusters.postgresql.cnpg.io Established={{ _cnpg_crd.stdout | default('') | trim }}
+      (rc={{ _cnpg_crd.rc | default('n/a') }})
+
+# Applying a Cluster manifest now would fail with "no matches for kind Cluster", which looks
+# like a broken manifest and is not.
+- name: Fail if the Cluster kind is not being served
+  ansible.builtin.assert:
+    that:
+      - _cnpg_crd.rc == 0
+      - (_cnpg_crd.stdout | trim) == "True"
+    fail_msg: >-
+      The CloudNativePG operator installed, but the API server is not serving
+      clusters.postgresql.cnpg.io yet. Applying a Cluster manifest now would fail
+      with "no matches for kind Cluster", which looks like a broken manifest
+      and is not. Re-run this role; if it persists, check the operator log:
+      kubectl -n {{ cloudnative_pg_namespace }} logs deployment/cloudnative-pg
+    success_msg: "clusters.postgresql.cnpg.io is Established — Cluster manifests can be applied"
+  when: not ansible_check_mode

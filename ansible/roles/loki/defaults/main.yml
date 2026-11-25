@@ -1,0 +1,32 @@
+# roles/loki: Loki as a log store through helm_release. See the role's README.md.
+---
+
+# Must exist before the role runs (it is not created here), together with the StorageClass.
+loki_namespace: loki
+
+# Tag and digest: the digest is what is pulled, the tag is for the reader. The template
+# splits this string into the chart's registry, repository, tag and digest fields.
+loki_image: ""
+
+# Checksum of the chart archive for loki_chart_version (set in the inventory).
+loki_chart_sha256: ""
+
+# How long logs are kept by default.
+loki_retention_hours: 744
+# Streams whose `ident` label matches the pattern below are kept longer: authentication
+# records are what an investigation needs after the rest has expired.
+loki_retention_login_hours: 744
+# A regular expression over the `ident` label. That label comes from your log shipper:
+# adjust it to what your shipper writes.
+loki_retention_login_idents: "sshd|sudo|systemd-logind"
+
+# Optional: the node that holds the volume. Set it when the StorageClass gives node-local
+# volumes, which cannot move; the single binary is then pinned to it.
+loki_node: ""
+# Requests and limits of the Loki pod, as a Kubernetes resources map. Empty leaves them to the
+# cluster's defaults; size them from what your log volume measures.
+loki_resources: {}
+# Size of the volume: retention times your daily log volume, with headroom.
+loki_volume_size: 10Gi
+# The StorageClass the volume claims. It must exist.
+loki_storage_class: longhorn

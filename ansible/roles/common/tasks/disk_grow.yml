@@ -1,0 +1,90 @@
+# roles/common: base setup of an Ubuntu VM: disk growth, a data disk found by its stable id, sshd hardening with guards. See the role's README.md.
+
+# pvs lists the physical volume under the root volume group. Empty output means no LVM, and the plain-partition path further down applies.
+- name: Get LVM physical volume device path
+  ansible.builtin.command: pvs --noheadings -o pv_name
+  register: _pv_device
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+# growpart exits non-zero with NOCHANGE when there is nothing to grow. That is success; only CHANGED counts as a change.
+- name: Grow partition to fill available disk space
+  ansible.builtin.command: >
+    growpart
+    /dev/{{ _pv_device.stdout | trim | regex_replace('/dev/([a-z]+)[0-9]+', '\1') }}
+    {{ _pv_device.stdout | trim | regex_replace('/dev/[a-z]+([0-9]+)', '\1') }}
+  register: _growpart
+  changed_when: "'CHANGED' in _growpart.stdout"
+  failed_when:
+    - _growpart.rc != 0
+    - "'NOCHANGE' not in _growpart.stdout"
+  when: _pv_device.rc == 0 and _pv_device.stdout | trim != ''
+
+# Read-only, so it runs in --check. pvresize gives no useful change signal, so the role compares the sizes itself.
+- name: Read how far the physical volume lags behind its partition
+  ansible.builtin.shell: |
+    set -o pipefail
+    part=$(blockdev --getsize64 {{ _pv_device.stdout | trim }})
+    pv=$(pvs --noheadings --units b --nosuffix -o pv_size {{ _pv_device.stdout | trim }} | tr -d ' ')
+    echo $((part - pv))
+  args:
+    executable: /bin/bash
+  register: _pv_lag
+  check_mode: false
+  changed_when: false
+  when: _pv_device.rc == 0 and _pv_device.stdout | trim != ''
+
+- name: Resize LVM physical volume to use new partition space
+  ansible.builtin.command: pvresize {{ _pv_device.stdout | trim }}
+  register: _pvresize
+  when:
+    - _pv_device.rc == 0
+    - _pv_device.stdout | trim != ''
+    - (_pv_lag.stdout | trim | int) > common_disk_grow_pv_slack_bytes
+
+# -r grows the file system with the volume. "matches existing size" is the idempotent no-op. The names are the Ubuntu installer defaults.
+- name: Extend root LV to fill available VG space and resize filesystem
+  ansible.builtin.command: lvextend -l +100%FREE -r /dev/ubuntu-vg/ubuntu-lv
+  register: _lvextend
+  changed_when: "_lvextend.stdout is search('[^n]changed from')"
+  failed_when:
+    - _lvextend.rc != 0
+    - "'matches existing size' not in _lvextend.stderr"
+  when:
+    - _pv_device.rc == 0
+    - _pv_device.stdout | trim != ''
+
+- name: Read the root device and its filesystem
+  ansible.builtin.command: findmnt -n -o SOURCE,FSTYPE /
+  register: _root_mount
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+# Cloud images put ext4 directly on a partition. Only that exact shape is grown without LVM; anything else is left alone.
+- name: Decide whether the root is an ext4 straight on a partition
+  ansible.builtin.set_fact:
+    _plain_root_dev: >-
+      {{ (_root_mount.stdout | trim).split()[0]
+         if (_pv_device.stdout | trim == ''
+             and (_root_mount.stdout | trim) is match('^/dev/[a-z]+[0-9]+ ext4$'))
+         else '' }}
+
+- name: Grow the root partition to fill the disk (no LVM)
+  ansible.builtin.command: >
+    growpart
+    /dev/{{ _plain_root_dev | regex_replace('/dev/([a-z]+)[0-9]+', '\1') }}
+    {{ _plain_root_dev | regex_replace('/dev/[a-z]+([0-9]+)', '\1') }}
+  register: _growpart_plain
+  changed_when: "'CHANGED' in _growpart_plain.stdout"
+  failed_when:
+    - _growpart_plain.rc != 0
+    - "'NOCHANGE' not in _growpart_plain.stdout"
+  when: _plain_root_dev != ''
+
+- name: Grow the ext4 filesystem to fill its partition (no LVM)
+  ansible.builtin.command: resize2fs {{ _plain_root_dev }}
+  register: _resize2fs
+  changed_when: "_resize2fs.stdout is search('is now [0-9]+')"
+  when: _plain_root_dev != ''

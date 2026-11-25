@@ -1,0 +1,199 @@
+# roles/vertical_pod_autoscaler: the Vertical Pod Autoscaler recommender, read-only. See the role's README.md.
+
+# One play variable names the cluster, one names its credentials; they must agree.
+- name: Check that target_cluster and target_kubeconfig name the same cluster
+  ansible.builtin.assert:
+    that:
+      - target_cluster in cluster_kubeconfigs
+      - (cluster_kubeconfigs[target_cluster] | expanduser) == (target_kubeconfig | expanduser)
+    fail_msg: >-
+      target_cluster is "{{ target_cluster }}" but target_kubeconfig is
+      {{ target_kubeconfig }}. Set both in the play's vars block: rendered
+      files go to {{ helm_values_dir }}/<target_cluster>, and a mismatch would
+      file one cluster's manifests under another cluster's name.
+    quiet: true
+
+# The recommender reads container usage from the metrics API. Read-only (runs in --check).
+- name: Ask whether the metrics API is available
+  ansible.builtin.command:
+    argv:
+      - "{{ kubectl_bin | expanduser }}"
+      - get
+      - apiservice
+      - v1beta1.metrics.k8s.io
+      - "--output=json"
+  environment:
+    KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+  register: _vpa_metrics_api
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+# Without the API the recommender would start and never write a recommendation, which looks
+# exactly like "nothing to recommend yet".
+- name: Stop if metrics-server does not serve the metrics API
+  ansible.builtin.assert:
+    that:
+      - _vpa_metrics_api.rc == 0
+      - >-
+        (_vpa_metrics_api.stdout | from_json).status.conditions
+        | selectattr('type', 'equalto', 'Available')
+        | selectattr('status', 'equalto', 'True') | list | length == 1
+    fail_msg: >-
+      The APIService v1beta1.metrics.k8s.io is missing or not Available. The
+      VPA recommender reads container usage from exactly that API; installed
+      without it, it would run and never write a single recommendation. RKE2
+      ships it as rke2-metrics-server in kube-system — look there first:
+      kubectl -n kube-system get deploy rke2-metrics-server;
+      kubectl get apiservice v1beta1.metrics.k8s.io -o yaml
+    success_msg: "metrics.k8s.io is Available — the recommender has its input"
+
+- name: Ensure the rendered-values directory exists
+  ansible.builtin.file:
+    path: "{{ helm_values_cluster_dir }}"
+    state: directory
+    mode: "0700"
+
+# Rendered outside the repository, mode 0600; the helm role diffs it against the release.
+- name: Render the vertical-pod-autoscaler values
+  ansible.builtin.template:
+    src: values.yaml.j2
+    dest: "{{ helm_values_cluster_dir }}/vertical-pod-autoscaler.yaml"
+    mode: "0600"
+  register: _vpa_values
+
+# Recommender only: the updater and the admission controller stay off, so nothing is evicted
+# or rewritten. The objects report what the workloads would need; nobody acts on it
+# automatically.
+- name: Install the VPA recommender
+  ansible.builtin.include_role:
+    name: helm_release
+  vars:
+    helm_release_name: vertical-pod-autoscaler
+    helm_release_chart: vertical-pod-autoscaler
+    helm_release_repo: https://kubernetes.github.io/autoscaler
+    helm_release_version: "{{ vertical_pod_autoscaler_chart_version }}"
+    helm_release_namespace: "{{ vertical_pod_autoscaler_namespace }}"
+    helm_release_values_file: "{{ helm_values_cluster_dir }}/vertical-pod-autoscaler.yaml"
+    helm_release_values_rendered_changed: "{{ _vpa_values is changed }}"
+
+# Skipped in --check: nothing was installed.
+- name: Wait for the recommender Deployment to become available
+  ansible.builtin.command:
+    argv:
+      - "{{ kubectl_bin | expanduser }}"
+      - "--namespace={{ vertical_pod_autoscaler_namespace }}"
+      - rollout
+      - status
+      - deployment/vertical-pod-autoscaler-recommender
+      - "--timeout=180s"
+  environment:
+    KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+  changed_when: false
+  when: not ansible_check_mode
+
+# An applied CRD is not a served one: the API server needs a moment to establish it.
+- name: Ask the API server whether it serves autoscaling.k8s.io/v1 VerticalPodAutoscalers
+  ansible.builtin.command:
+    argv:
+      - "{{ kubectl_bin | expanduser }}"
+      - get
+      - crd
+      - verticalpodautoscalers.autoscaling.k8s.io
+      - "--output=json"
+  environment:
+    KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+  register: _vpa_crd
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+- name: Report the CRD state in a dry run
+  ansible.builtin.debug:
+    msg: >-
+      verticalpodautoscalers.autoscaling.k8s.io:
+      {{ 'present' if _vpa_crd.rc == 0 else 'not installed yet (expected before the first real run)' }}
+  when: ansible_check_mode
+
+# Applying VPA objects now would fail with "no matches for kind", which looks like a broken
+# manifest and is not.
+- name: Fail if the VerticalPodAutoscaler kind is not being served
+  ansible.builtin.assert:
+    that:
+      - _vpa_crd.rc == 0
+      - >-
+        (_vpa_crd.stdout | from_json).status.conditions
+        | selectattr('type', 'equalto', 'Established')
+        | selectattr('status', 'equalto', 'True') | list | length == 1
+    fail_msg: >-
+      The chart installed, but the API server does not serve
+      verticalpodautoscalers.autoscaling.k8s.io yet. Applying <your VPA manifests>
+      now would fail with "no matches for kind VerticalPodAutoscaler". Re-run
+      this role; if it persists: kubectl get crd | grep autoscaling.k8s.io
+    success_msg: "VerticalPodAutoscaler is Established — <your VPA manifests> can be applied"
+  when: not ansible_check_mode
+
+# The next tasks only report; they change nothing. Read-only, so they run in --check.
+- name: Read every VerticalPodAutoscaler in the cluster
+  ansible.builtin.command:
+    argv:
+      - "{{ kubectl_bin | expanduser }}"
+      - get
+      - verticalpodautoscalers.autoscaling.k8s.io
+      - "--all-namespaces"
+      - "--output=json"
+  environment:
+    KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+  register: _vpa_objects
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+- name: Sort them by what their conditions say
+  ansible.builtin.set_fact:
+    _vpa_total: >-
+      {{ ((_vpa_objects.stdout | from_json)['items'] | length) if _vpa_objects.rc == 0 else 0 }}
+    _vpa_recommended: >-
+      {%- set found = [] -%}
+      {%- if _vpa_objects.rc == 0 -%}
+        {%- for v in (_vpa_objects.stdout | from_json)['items'] -%}
+          {%- if 'recommendation' in (v.status | default({})) -%}
+            {%- set _ = found.append(v.metadata.name) -%}
+          {%- endif -%}
+        {%- endfor -%}
+      {%- endif -%}
+      {{ found | length }}
+    _vpa_unsupported: >-
+      {%- set bad = [] -%}
+      {%- if _vpa_objects.rc == 0 -%}
+        {%- for v in (_vpa_objects.stdout | from_json)['items'] -%}
+          {%- for c in (v.status | default({})).get('conditions', []) -%}
+            {%- if c.type == 'ConfigUnsupported' and c.status == 'True' -%}
+              {%- set _ = bad.append(v.metadata.namespace ~ '/' ~ v.metadata.name) -%}
+            {%- endif -%}
+          {%- endfor -%}
+        {%- endfor -%}
+      {%- endif -%}
+      {{ bad | join(', ') }}
+
+- name: Report how many objects already carry a recommendation
+  ansible.builtin.debug:
+    msg: >-
+      {{ _vpa_recommended }} of {{ _vpa_total }} VerticalPodAutoscaler objects
+      carry a recommendation.
+      {%- if _vpa_total | int == 0 %} None exist yet — next:
+      kubectl apply -k <your VPA manifests> --server-side{% endif %}
+
+# ConfigUnsupported means the recommender ignores the object, so its target would never get a
+# recommendation. This turns that silence into a failure.
+- name: Stop on an object the recommender refuses
+  ansible.builtin.assert:
+    that:
+      - _vpa_unsupported | length == 0
+    fail_msg: >-
+      The recommender refuses these objects from <your VPA manifests> (condition
+      ConfigUnsupported=True): {{ _vpa_unsupported }}.
+      Read the message with: kubectl -n <namespace> describe vpa <name>.
+      The usual cause is a targetRef at a StatefulSet an operator owns — point
+      it at the owning object instead (kind Prometheus or Alertmanager).
+    quiet: true

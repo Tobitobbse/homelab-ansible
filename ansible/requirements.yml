@@ -1,0 +1,7 @@
+# Collections the roles use beyond ansible-core:
+#   ansible-galaxy collection install -r requirements.yml
+collections:
+  - name: ansible.posix       # sysctl (rke2_common), mount (docker), authorized_key (users, qdevice_witness)
+    version: ">=1.5.0"
+  - name: community.crypto    # openssh_keypair (ssh_keys): an existing key is left alone, a missing one created
+    version: ">=2.0.0"

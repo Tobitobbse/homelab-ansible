@@ -1,0 +1,20 @@
+# roles/log_volume: after the switch, the mount must show the filesystem and options the role requires.
+---
+# Read from the kernel's view of the mount, not from fstab: fstab says what was asked for.
+- name: Split the findmnt answer into source, filesystem and options
+  ansible.builtin.set_fact:
+    _lv_mnt_fields: "{{ (_lv_findmnt.stdout | trim).split() }}"
+
+# A difference-of-sets test: every required option must be present, extras are fine.
+- name: Assert filesystem and options
+  ansible.builtin.assert:
+    that:
+      - _lv_mnt_fields | length == 3
+      - _lv_mnt_fields[1] == 'ext4'
+      - log_volume_required_opts | difference(_lv_mnt_fields[2].split(',')) | length == 0
+    quiet: true
+    fail_msg: >-
+      {{ inventory_hostname }}: {{ log_volume_path }} is mounted from the volume, but as
+      '{{ _lv_findmnt.stdout | trim }}'; this role requires ext4 with {{ log_volume_required_opts | join(',') }}.
+      Missing: {{ log_volume_required_opts | difference((_lv_mnt_fields[2] | default('')).split(',')) | join(',') }}.
+      Check the line in {{ log_volume_fstab }}.

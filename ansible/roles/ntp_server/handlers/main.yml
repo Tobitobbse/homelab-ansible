@@ -1,0 +1,7 @@
+# roles/ntp_server: chrony serving time to the local network, asked like a client before the run ends. See the role's README.md.
+---
+# A restart, not a reload: the server and allow directives are read at start.
+- name: Restart chrony
+  ansible.builtin.systemd:
+    name: chrony
+    state: restarted

@@ -1,0 +1,16 @@
+# roles/ca_trust: the cluster CA in the system trust store. See the role's README.md.
+# Where Debian and Ubuntu look for locally added authorities. update-ca-certificates reads every
+# *.crt here and rebuilds /etc/ssl/certs/ca-certificates.crt from them.
+ca_trust_dir: /usr/local/share/ca-certificates
+ca_trust_filename: lab-ca.crt
+
+# The secret in the cluster where cert-manager keeps the root of the CA.
+ca_trust_namespace: cert-manager
+ca_trust_secret: lab-ca-tls
+ca_trust_control_host: "{{ groups['control'] | first }}"
+
+# true: the CA goes into the system store and every client of the machine trusts it.
+# false: the certificate is only written to ca_trust_dir, for one program that names the file
+# itself. Use a directory of your own then, never /usr/local/share/ca-certificates: a package
+# upgrade of ca-certificates runs update-ca-certificates and would pick the file up there.
+ca_trust_system_store: true

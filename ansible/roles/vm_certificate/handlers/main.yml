@@ -1,0 +1,7 @@
+# roles/vm_certificate: a certificate from the cluster CA for a daemon outside the cluster. See the role's README.md.
+# Runs once at the end of the play, and only if a file changed, which is why it is a handler and
+# not a task: reloading on every run would interrupt the service for no reason.
+- name: Reload the service using the certificate
+  ansible.builtin.command: "{{ vm_certificate_reload_command }}"
+  when: vm_certificate_reload_command | length > 0
+  changed_when: true

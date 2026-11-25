@@ -1,0 +1,234 @@
+# roles/rke2_etcd_unwedge: a watchdog that frees etcd when rke2-server hangs on its own log pipe. See the role's README.md.
+---
+
+# Read-only, so it also runs in check mode.
+- name: Check that this host actually runs an RKE2 server
+  ansible.builtin.stat:
+    path: /usr/local/lib/systemd/system/{{ rke2_etcd_unwedge_unit }}
+  register: _unwedge_unit_file
+  check_mode: false
+
+# Control-plane nodes only: a worker has no etcd, so a watchdog that signals "the etcd process" would have nothing legitimate to find.
+- name: Refuse to install the etcd watchdog on a host without an RKE2 server
+  ansible.builtin.assert:
+    that: _unwedge_unit_file.stat.exists
+    fail_msg: >-
+      {{ inventory_hostname }} has no /usr/local/lib/systemd/system/{{ rke2_etcd_unwedge_unit }}.
+      This role belongs on the RKE2 SERVER nodes only — the
+      rke2_servers group. A worker has no
+      etcd, so a watchdog that kills "the etcd process" has nothing legitimate
+      to find here.
+    success_msg: "{{ rke2_etcd_unwedge_unit }} exists — this is an RKE2 server"
+
+# The watchdog reports through the node exporter's textfile directory; without an agreed path the metric would be written where nothing reads it.
+- name: Refuse to install without a textfile directory to report into
+  ansible.builtin.assert:
+    that: node_exporter_textfile_dir is defined and node_exporter_textfile_dir | length > 0
+    fail_msg: >-
+      node_exporter_textfile_dir is not defined. It lives in
+      inventory/<yours>/group_vars/all/vars.yml because roles/node_exporter and this role
+      must agree on one path; without it the watchdog would write its metric
+      where nothing reads it, and nothing would say so.
+
+# The directory is shared with the node_exporter role; both must set the same group or they fight over its permissions.
+- name: Refuse to install without the shared textfile-writer group name
+  ansible.builtin.assert:
+    that: node_exporter_textfile_group is defined and node_exporter_textfile_group | length > 0
+    fail_msg: >-
+      node_exporter_textfile_group is not defined. Also in
+      inventory/<yours>/group_vars/all/vars.yml, next to node_exporter_textfile_dir — this
+      role runs as root and does not need it for itself, but the directory
+      task below must set the SAME group roles/node_exporter uses or the two
+      roles fight over the directory's permissions depending on which ran last.
+
+# The watchdog recognises a wedged etcd by its kernel wait channel, and the symbol names differ
+# between kernel versions: at least one of rke2_etcd_unwedge_wchan_allow must exist here.
+- name: Look up the pipe-write wait channels this kernel names
+  ansible.builtin.command:
+    argv: [grep, -cE, ' ({{ rke2_etcd_unwedge_wchan_allow | join("|") }})$', /proc/kallsyms]
+  register: _unwedge_wchan
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Refuse to install a watchdog that cannot recognise a wedge on this kernel
+  ansible.builtin.assert:
+    that: (_unwedge_wchan.stdout | default('0') | int) > 0
+    fail_msg: >-
+      None of rke2_etcd_unwedge_wchan_allow ({{ rke2_etcd_unwedge_wchan_allow | join(', ') }}) is a
+      kernel symbol on {{ inventory_hostname }}. Check
+      `grep -E " (anon_)?pipe_write$" /proc/kallsyms` and extend the list. Nothing is installed
+      until this passes.
+    quiet: true
+
+# Installed as root's tool; the timer runs it every interval.
+- name: Install the watchdog
+  ansible.builtin.copy:
+    src: rke2-etcd-unwedge.py
+    dest: /usr/local/sbin/rke2-etcd-unwedge
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Restart rke2-etcd-unwedge timer
+
+- name: Create the state directory
+  ansible.builtin.file:
+    path: "{{ rke2_etcd_unwedge_state_file | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# Mode 2775: group-writable and setgid, so files written by different roles stay in one group.
+- name: Ensure the node_exporter textfile directory exists
+  ansible.builtin.file:
+    path: "{{ node_exporter_textfile_dir }}"
+    state: directory
+    owner: root
+    group: "{{ node_exporter_textfile_group }}"
+    mode: "2775"
+
+- name: Install the systemd service
+  ansible.builtin.template:
+    src: rke2-etcd-unwedge.service.j2
+    dest: /etc/systemd/system/rke2-etcd-unwedge.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart rke2-etcd-unwedge timer
+
+- name: Install the systemd timer
+  ansible.builtin.template:
+    src: rke2-etcd-unwedge.timer.j2
+    dest: /etc/systemd/system/rke2-etcd-unwedge.timer
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart rke2-etcd-unwedge timer
+
+# Not in check mode: the unit files do not exist yet on a first dry run.
+- name: Enable and start the timer
+  ansible.builtin.systemd_service:
+    name: rke2-etcd-unwedge.timer
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: not ansible_check_mode
+
+# Flush handlers so the proof below tests the configuration this run wrote.
+- name: Apply a pending change before proving anything about it
+  ansible.builtin.meta: flush_handlers
+
+# `--dry-run` measures and decides but never signals a process.
+- name: Ask the watchdog what it sees on this machine, without letting it act
+  ansible.builtin.command:
+    cmd: /usr/local/sbin/rke2-etcd-unwedge --dry-run
+  environment:
+    UNWEDGE_UNIT: "{{ rke2_etcd_unwedge_unit }}"
+    UNWEDGE_ETCD_COMM: "{{ rke2_etcd_unwedge_etcd_comm }}"
+    UNWEDGE_RUNTIME_COMM: "{{ rke2_etcd_unwedge_runtime_comm }}"
+    UNWEDGE_WCHAN_ALLOW: "{{ rke2_etcd_unwedge_wchan_allow | join(',') }}"
+    UNWEDGE_MIN_RESTARTS: "{{ rke2_etcd_unwedge_min_restarts }}"
+    UNWEDGE_MIN_ETCD_AGE: "{{ rke2_etcd_unwedge_min_etcd_age }}"
+    UNWEDGE_CONFIRMATIONS: "{{ rke2_etcd_unwedge_confirmations }}"
+    UNWEDGE_COOLDOWN: "{{ rke2_etcd_unwedge_cooldown }}"
+    UNWEDGE_MAX_KILLS_24H: "{{ rke2_etcd_unwedge_max_kills_24h }}"
+    UNWEDGE_WAIT_AFTER: "{{ rke2_etcd_unwedge_wait_after }}"
+    UNWEDGE_STATE: "{{ rke2_etcd_unwedge_state_file }}"
+    UNWEDGE_METRICS: "{{ rke2_etcd_unwedge_metrics_file }}"
+  register: _unwedge_dry
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Show what it sees
+  ansible.builtin.debug:
+    var: _unwedge_dry.stdout_lines
+  when: not ansible_check_mode
+
+- name: Say what the dry run could not measure
+  ansible.builtin.debug:
+    msg: >-
+      --check: the watchdog is not installed here yet, so `--dry-run` was not
+      asked what it sees on this machine. A real run would install it, ask, and
+      refuse to finish if the answer were "cannot measure". The kernel symbol check above
+      ran for real.
+  when: ansible_check_mode
+
+# Exit code 2 means "cannot measure". A watchdog that cannot read systemd state or /proc never acts, which is worse than none because it looks installed.
+- name: Refuse a watchdog that cannot measure this machine
+  ansible.builtin.assert:
+    that: _unwedge_dry.rc != 2
+    fail_msg: >-
+      rke2-etcd-unwedge --dry-run could not measure {{ inventory_hostname }}:
+      {{ _unwedge_dry.stdout | default('') }} {{ _unwedge_dry.stderr | default('') }}
+      A watchdog that cannot read systemctl or /proc would never act.
+    success_msg: "{{ _unwedge_dry.stdout_lines | first | default('') }}"
+  when: not ansible_check_mode
+
+# Proves the sandbox of the unit (read-write paths, capabilities) allows what the tool needs.
+- name: Run the watchdog once through its unit
+  ansible.builtin.command:
+    cmd: systemctl start rke2-etcd-unwedge.service
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Read the metric it left behind
+  ansible.builtin.slurp:
+    src: "{{ rke2_etcd_unwedge_metrics_file }}"
+  register: _unwedge_metric
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Read whether it could also write its state file
+  ansible.builtin.stat:
+    path: "{{ rke2_etcd_unwedge_state_file }}"
+  register: _unwedge_state
+  failed_when: false
+  when: not ansible_check_mode
+
+# Without its state file the watchdog has no cooldown and no daily cap.
+- name: Check that the run wrote both the metric file and the state file
+  ansible.builtin.assert:
+    that:
+      - _unwedge_metric.content is defined
+      - "'rke2_etcd_unwedge_up 1' in (_unwedge_metric.content | b64decode)"
+      - _unwedge_state.stat.exists
+      - _unwedge_state.stat.size > 0
+    fail_msg: >-
+      After a run through the unit, {{ rke2_etcd_unwedge_metrics_file }} must
+      hold `rke2_etcd_unwedge_up 1` and {{ rke2_etcd_unwedge_state_file }} must
+      exist and not be empty. Either the sandbox blocked one of the two writes
+      (journalctl -u rke2-etcd-unwedge, ReadWritePaths in the unit) or the run
+      could not measure the host. A watchdog without its state file has no
+      cooldown and no daily cap — it would signal on every run of the timer.
+    success_msg: >-
+      {{ rke2_etcd_unwedge_metrics_file }} reports the watchdog up, and
+      {{ rke2_etcd_unwedge_state_file }} exists with
+      {{ _unwedge_state.stat.size | default(0) }} bytes
+  when: not ansible_check_mode
+
+# Informational: the metric reaches the monitoring system only if node_exporter reads the textfile directory.
+- name: Say what still stands between this metric and Prometheus
+  ansible.builtin.debug:
+    msg: >-
+      The watchdog reports into {{ rke2_etcd_unwedge_metrics_file }}. Prometheus
+      sees it only after node_exporter runs with
+      --collector.textfile.directory={{ node_exporter_textfile_dir }}, which
+      is set up by the node_exporter role — not from
+      this playbook: apply roles/node_exporter with the textfile collector to
+      {{ inventory_hostname }} as well.
+  when: not ansible_check_mode
+
+- name: Show the timer's next run
+  ansible.builtin.command:
+    cmd: systemctl list-timers rke2-etcd-unwedge.timer --no-pager
+  register: _unwedge_timer
+  changed_when: false
+  check_mode: false
+  when: not ansible_check_mode
+
+- name: The watchdog is in place
+  ansible.builtin.debug:
+    var: _unwedge_timer.stdout_lines
+  when: not ansible_check_mode

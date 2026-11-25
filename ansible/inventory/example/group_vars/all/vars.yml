@@ -1,0 +1,180 @@
+# Example group_vars for the roles in this repository. Every value here is a working default for a
+# small cluster that downloads straight from the upstream projects; change what differs for you.
+
+# --- Control node -----------------------------------------------------------------------------
+# The repository root as seen from the control node (playbooks live in ansible/playbooks).
+repo_root: "{{ playbook_dir | dirname | dirname }}"
+
+# A named kubeconfig instead of ~/.kube/config, so a second cluster never overwrites the first.
+kubeconfig_path: "~/.kube/cluster.yaml"
+kubeconfig_context: "cluster"
+target_kubeconfig: "{{ kubeconfig_path }}"
+
+# Ansible's command module does not read your interactive PATH: name the binaries explicitly.
+kubectl_bin: >-
+  {{ lookup('first_found',
+            ['~/.local/bin/kubectl', '/usr/local/bin/kubectl', '/usr/bin/kubectl']
+            | map('expanduser') | list, errors='ignore')
+     | default('kubectl', true) }}
+helm_bin: >-
+  {{ lookup('first_found',
+            ['~/.local/bin/helm', '/usr/local/bin/helm', '/usr/bin/helm']
+            | map('expanduser') | list, errors='ignore')
+     | default('helm', true) }}
+
+# --- Cluster ----------------------------------------------------------------------------------
+# A DNS name (or a load balancer in front of the servers) that every node can reach on 6443/9345.
+k8s_api_host: "api.cluster.home.arpa"
+rke2_server_group: "rke2_servers"
+# The API name must be in the server certificate, or joining nodes and kubectl refuse it.
+rke2_tls_sans: ["{{ k8s_api_host }}"]
+rke2_version: "<version>+rke2rN"   # set the version you tested; every node joins with the same one
+# rke2_token: set it in an encrypted file (ansible-vault), never in plain text:
+#   ansible-vault create inventory/mine/group_vars/all/vault.yml
+
+# --- Downloads --------------------------------------------------------------------------------
+# The roles can fetch through a caching proxy (a generic remote repository that mirrors the
+# upstream path 1:1). Off here: every download goes straight to the upstream project.
+artifact_proxy_enabled: false
+artifact_proxy_strict: false     # true: no fallback to the upstream registry when the proxy fails
+artifact_proxy_host: "proxy.home.arpa"
+# Which checker roles/artifact_proxy_gate runs; `artifactory` is the one shipped (JFrog Artifactory,
+# whose repositories live under /artifactory).
+artifact_proxy_flavor: artifactory
+artifact_proxy_url: "https://{{ artifact_proxy_host }}/artifactory"
+# Only read with artifact_proxy_enabled: true — which registry and which chart repository go through
+# which remote. See roles/artifact_proxy_gate and roles/rke2_common/templates/registries.yaml.j2.
+# One entry per remote, e.g.
+#   - { key: example-docker, packageType: docker, mirrors: docker.io, consumer: containerd }
+artifact_remotes: []
+artifact_docker_mirrors: {}
+artifact_helm_mirrors: {}
+artifact_generic_upstream:
+  github: "https://github.com"
+  dl_k8s: "https://dl.k8s.io"
+  get_helm: "https://get.helm.sh"
+  get_rke2: "https://get.rke2.io"
+  hashicorp_apt: "https://apt.releases.hashicorp.com"
+  docker_apt: "https://download.docker.com"
+artifact_base_github: "{{ artifact_generic_upstream.github }}"
+artifact_base_dl_k8s: "{{ artifact_generic_upstream.dl_k8s }}"
+artifact_base_get_helm: "{{ artifact_generic_upstream.get_helm }}"
+artifact_base_get_rke2: "{{ artifact_generic_upstream.get_rke2 }}"
+artifact_base_hashicorp_apt: "{{ artifact_generic_upstream.hashicorp_apt }}"
+artifact_base_docker_apt: "{{ artifact_generic_upstream.docker_apt }}"
+artifact_rke2_artifact_url: "{{ artifact_base_github }}/rancher/rke2/releases/download"
+
+# --- Hosts ------------------------------------------------------------------------------------
+docker_data_root: /var/lib/docker
+
+# The DNS domain of the managed machines; templates that need it read this variable.
+site_domain: home.arpa
+
+# --- Accounts and keys (roles/users, roles/ssh_keys) ------------------------------------------
+# The account that runs Ansible on the control node; it owns the key registry.
+management_user: "{{ lookup('ansible.builtin.env', 'USER') }}"
+# Every account, once. Its authorized_keys is set to EXACTLY the matching files in
+# ansible/files/authorized_keys/ (see the README there). No password_hash = no password, keys only.
+managed_users:
+  - name: automation
+    comment: "Configuration management"
+    # Passwordless sudo lets Ansible escalate without --ask-become-pass. Off here; set it to true
+    # for this one account if you run playbooks unattended.
+    sudo_nopasswd: false
+  - name: admin
+    comment: "Human administrator"
+    groups: [sudo]
+    # password_hash: set it in a vault file (openssl passwd -6), never in plain text
+# One key pair per (local user -> remote user @ host); roles/ssh_keys writes the public halves into
+# the registry. ssh_config: true adds a Host entry to the local user's ~/.ssh/config.
+ssh_key_sets:
+  - {local_user: "{{ management_user }}", remote_user: automation, ssh_config: false}
+  - {local_user: "{{ management_user }}", remote_user: admin, ssh_config: true}
+ssh_key_targets: "{{ groups['all'] | difference(groups['control']) | difference(groups['hypervisors']) | list }}"
+
+# --- Time (roles/ntp_server, roles/ntp_client) ------------------------------------------------
+ntp_server_allow_networks: ["192.0.2.0/24"]
+
+# --- Metrics (roles/node_exporter and every role that writes a textfile metric) --------------
+node_exporter_textfile_dir: "/var/lib/node_exporter/textfile_collector"
+node_exporter_textfile_group: "node-exporter-textfile"
+
+# --- Load balancer pair (roles/haproxy_lb) ----------------------------------------------------
+# The virtual address keepalived moves between the load balancers; k8s_api_host should resolve to it.
+k8s_vip: "192.0.2.230"
+k8s_vip_prefix: 32               # the prefix length the VIP is added with
+# The higher number holds the VIP while it is healthy.
+haproxy_vrrp_priorities:
+  lb-1.home.arpa: 150
+  lb-2.home.arpa: 100
+# haproxy_vrrp_fall_weight (default -60) must exceed the gap between these priorities, so that a node
+# whose HAProxy is down drops below its peer.
+# haproxy_vrrp_password: in a vault file (keepalived's auth_pass, at most 8 characters).
+
+# --- Kubernetes add-ons from the control node (longhorn, rancher, loki, cloudnative_pg, VPA) --
+target_cluster: "main"
+# Optional: a separate management cluster that runs Rancher (roles rancher, rancher_import).
+# Leave it out if you have one cluster only.
+cluster_kubeconfigs:
+  main: "{{ kubeconfig_path }}"
+  management: "{{ rancher_kubeconfig_path }}"
+rancher_kubeconfig_path: "~/.kube/management.yaml"
+rancher_hostname: "cluster-ui.home.arpa"
+rancher_address: "192.0.2.240"   # where rancher_hostname must resolve to
+# rancher_bootstrap_password and rancher_admin_password: in a vault file.
+# Rendered Helm values land here, one subdirectory per cluster, outside the repository (they may
+# carry a password).
+helm_values_dir: "{{ '~/.config/ansible/helm-values' | expanduser }}"
+helm_values_cluster_dir: "{{ helm_values_dir }}/{{ target_cluster }}"
+# Chart versions: set the version you tested (the roles pin nothing).
+longhorn_version: "<version>"
+cloudnative_pg_chart_version: "<version>"
+loki_chart_version: "<version>"
+vertical_pod_autoscaler_chart_version: "<version>"
+rancher_version: "<version>"
+# Namespaces and settings; the values are the projects' own defaults.
+longhorn_namespace: longhorn-system
+longhorn_replica_count: 3
+longhorn_data_path: /var/lib/longhorn
+longhorn_default_class: true
+longhorn_disk_reserved_percent: 30
+cloudnative_pg_namespace: cnpg-system
+vertical_pod_autoscaler_namespace: vpa
+rancher_namespace: cattle-system
+rancher_repo: "https://releases.rancher.com/server-charts/stable"
+rancher_replicas: 3
+rancher_tls_source: rancher
+rancher_admin_user: admin
+# Further clusters to attach to Rancher: [{name: ..., kubeconfig: ...}]. Empty: none.
+rancher_import_targets: []
+artifact_proxy_reader_enabled: false
+artifact_generic_base: {}
+
+# --- Disk encryption (roles/tang) -------------------------------------------------------------
+# The machines whose encrypted root disk is bound to this Tang server (clevis luks bind).
+tang_clients: []   # the addresses of the machines whose disks are bound to the Tang server
+
+# --- Optional caching proxy (artifact_proxy_enabled: true) ------------------------------------
+# Read-only accounts on the proxy; their passwords go into artifact_proxy_readers in your vault file.
+proxy_reader_apt: apt-reader
+proxy_reader_nodes: node-reader
+proxy_reader_charts: chart-reader
+# Their passwords, keyed by the names above; set them in your vault file, never here.
+artifact_proxy_readers: {}
+
+# --- Versions: set the releases you tested ----------------------------------------------------
+# The roles carry no pins of their own. Fill these in (and node_exporter_sha256sums from the
+# release's sha256sums.txt) before the first run; the roles stop with a clear message otherwise.
+# k8s_tools_helm_version: "<version>"
+# k8s_tools_kompose_version: "<version>"
+# k8s_tools_k9s_version: "<version>"
+# k8s_tools_promtool_version: "<version>"
+# node_exporter_version: "<version>"   # set the version you tested
+# node_exporter_sha256sums: {"<version>": "<sha256 of node_exporter-<version>.linux-amd64.tar.gz>"}
+
+# --- Exposure (secure by default) -------------------------------------------------------------
+# The HAProxy stats and metrics page listens on localhost; open it to the network and set a login:
+# haproxy_stats_bind_address: "0.0.0.0"
+# haproxy_stats_auth: "admin:<password from your vault file>"
+# SSH host keys are checked against ~/.ssh/known_hosts; for machines that are rebuilt often you may
+# relax this per host pattern (ssh_keys_strict_host_key_checking: "accept-new").

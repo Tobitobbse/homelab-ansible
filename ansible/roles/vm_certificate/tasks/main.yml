@@ -1,0 +1,244 @@
+# roles/vm_certificate: a certificate for a machine, not a pod.
+# cert-manager issues certificates for anything with an Ingress. A daemon on a VM or on a hypervisor
+# has none, so the Certificate object is rendered here, applied from the control node, signed by the
+# same CA every Ingress uses, and the result is copied to the machine: one authority to trust.
+# This is not automatic renewal. cert-manager keeps the SECRET fresh, but only a run of this role
+# pushes the new bytes onto the machine, hence the long default lifetime.
+
+# Without a name and a destination the role would create a certificate nobody asked for and write
+# it nowhere.
+- name: Refuse to issue a certificate for nothing
+  ansible.builtin.assert:
+    that:
+      - vm_certificate_name | length > 0
+      - vm_certificate_files | length > 0
+    fail_msg: >-
+      vm_certificate_name and vm_certificate_files are both required. Without
+      them this role would create a certificate nobody asked for and write it
+      nowhere.
+
+# Everything that talks to Kubernetes runs on the control node, once (run_once): the hosts in the
+# play share one certificate, and two of them applying the same object in parallel is a race with
+# no upside.
+#
+# Two traps with delegate_to. It changes WHERE a task runs, not WHOSE variables it is rendered
+# with: variables defined for the control node's group are undefined for the target, so they are
+# read through hostvars, which also says out loud that these paths belong to the control node.
+# And it does not change WITH WHICH PRIVILEGES a task runs: a play with become: true would try
+# sudo on the control node, hence `become: false` on every delegated task below.
+- name: Borrow the control node's paths
+  ansible.builtin.set_fact:
+    _vmc_kubectl: "{{ hostvars[vm_certificate_control_host].kubectl_bin }}"
+    _vmc_kubeconfig: "{{ hostvars[vm_certificate_control_host].kubeconfig_path }}"
+    _vmc_dir: "{{ hostvars[vm_certificate_control_host].helm_values_dir }}"
+
+# template does not create a parent directory, and a fresh control node may not have this one.
+- name: Make sure the directory for the rendered Certificate exists
+  ansible.builtin.file:
+    path: "{{ _vmc_dir }}"
+    state: directory
+  delegate_to: "{{ vm_certificate_control_host }}"
+  become: false
+  run_once: true
+
+- name: Look at the Certificate file an earlier run rendered
+  ansible.builtin.stat:
+    path: "{{ _vmc_dir }}/cert-{{ vm_certificate_name }}.yaml"
+  delegate_to: "{{ vm_certificate_control_host }}"
+  become: false
+  run_once: true
+  register: _vmc_rendered
+
+# A file rendered earlier with elevated privileges is owned by root and cannot be overwritten by
+# the unprivileged render below, which would fail with a bare "Permission denied". Checked first
+# and named.
+- name: Refuse to fail later on a file left by a run with sudo
+  ansible.builtin.assert:
+    that: not _vmc_rendered.stat.exists or _vmc_rendered.stat.writeable
+    fail_msg: >-
+      {{ _vmc_rendered.stat.path | default('') }} belongs to
+      {{ _vmc_rendered.stat.pw_name | default('?') }} and is not writable by
+      the account running this playbook — rendered with sudo by a run before
+      the become fix. Once, on the control node: sudo chown "$USER:" '{{ _vmc_rendered.stat.path | default('') }}'
+    quiet: true
+  run_once: true
+
+- name: Render the Certificate object
+  ansible.builtin.template:
+    src: certificate.yaml.j2
+    dest: "{{ _vmc_dir }}/cert-{{ vm_certificate_name }}.yaml"
+    mode: "0600"
+  delegate_to: "{{ vm_certificate_control_host }}"
+  become: false
+  run_once: true
+
+# Client-side apply: one small object. The result is judged per line of its output, because the
+# same file may also hold a Namespace that is always "unchanged".
+- name: Apply the Certificate object
+  ansible.builtin.command: >
+    {{ _vmc_kubectl | expanduser }} apply
+    -f {{ _vmc_dir }}/cert-{{ vm_certificate_name }}.yaml
+  environment:
+    KUBECONFIG: "{{ _vmc_kubeconfig | expanduser }}"
+  delegate_to: "{{ vm_certificate_control_host }}"
+  become: false
+  run_once: true
+  register: _vm_cert_apply
+  changed_when: >-
+    _vm_cert_apply.stdout_lines | reject('search', ' unchanged$') | list | length > 0
+
+# Waits for THIS version of the Certificate, not for any Ready. After a spec change the
+# certificate of the previous version stays Ready until cert-manager notices, so a plain wait
+# returns at once and the old material would be copied. A Ready condition carries the generation
+# it was computed for; only when that equals the object's current generation does it speak about
+# the spec that was just applied.
+# Skipped in --check: nothing was applied, so there is no new version to wait for.
+- name: Wait until cert-manager has signed the version just applied
+  ansible.builtin.command:
+    argv:
+      - "{{ _vmc_kubectl | expanduser }}"
+      - "--namespace={{ vm_certificate_namespace }}"
+      - get
+      - "certificate/{{ vm_certificate_name | replace('.', '-') }}"
+      - "--output=json"
+  environment:
+    KUBECONFIG: "{{ _vmc_kubeconfig | expanduser }}"
+  delegate_to: "{{ vm_certificate_control_host }}"
+  become: false
+  run_once: true
+  register: _vmc_cert_obj
+  changed_when: false
+  when: not ansible_check_mode
+  until: >-
+    _vmc_cert_obj.rc == 0
+    and ((_vmc_cert_obj.stdout | from_json).status.conditions | default([])
+         | selectattr('type', 'equalto', 'Ready')
+         | selectattr('status', 'equalto', 'True')
+         | selectattr('observedGeneration', 'defined')
+         | selectattr('observedGeneration', 'equalto', (_vmc_cert_obj.stdout | from_json).metadata.generation)
+         | list | length) == 1
+  retries: 24
+  delay: 5
+
+# JSON rather than jsonpath: the keys are literally "tls.crt" and "ca.crt", and escaping the dot
+# for a jsonpath gets eaten by shell-style splitting in the command module, which returns an
+# empty string with exit code 0. Parsing JSON has no such trap.
+# Read-only, so it runs in --check too. In a dry run a Secret that does not exist yet (a
+# certificate that is new in this run) is reported below instead of failing the play.
+# no_log: the private key is in this output.
+- name: Read the signed material
+  ansible.builtin.command:
+    argv:
+      - "{{ _vmc_kubectl | expanduser }}"
+      - "--namespace={{ vm_certificate_namespace }}"
+      - get
+      - secret
+      - "{{ vm_certificate_name | replace('.', '-') }}-tls"
+      - "--output=json"
+  environment:
+    KUBECONFIG: "{{ _vmc_kubeconfig | expanduser }}"
+  delegate_to: "{{ vm_certificate_control_host }}"
+  become: false
+  run_once: true
+  register: _vm_cert_secret
+  check_mode: false
+  changed_when: false
+  failed_when: >-
+    _vm_cert_secret.rc != 0
+    and not (ansible_check_mode and 'NotFound' in (_vm_cert_secret.stderr | default('')))
+  no_log: true
+
+# The real run applies the Certificate and waits for it first; a dry run cannot compare anything.
+- name: Say in check mode that the certificate does not exist yet
+  ansible.builtin.debug:
+    msg: >-
+      Check mode — Secret {{ vm_certificate_namespace }}/{{ vm_certificate_name | replace('.', '-') }}-tls
+      does not exist yet. A real run applies the Certificate, waits for
+      cert-manager to sign it and then writes
+      {{ vm_certificate_files | map(attribute='dest') | join(', ') }}.
+      Nothing below can be compared today.
+  run_once: true
+  when: _vm_cert_secret.rc != 0
+
+- name: Sort it into cert, key and CA
+  ansible.builtin.set_fact:
+    _vm_cert:
+      cert: "{{ _d['tls.crt'] | b64decode }}"
+      key: "{{ _d['tls.key'] | b64decode }}"
+      ca: "{{ _d['ca.crt'] | b64decode }}"
+      combined: "{{ (_d['tls.crt'] | b64decode) ~ (_d['tls.key'] | b64decode) }}"
+  vars:
+    _d: "{{ (_vm_cert_secret.stdout | from_json).data }}"
+  no_log: true
+  when: _vm_cert_secret.rc == 0
+
+# The object check behind the wait: does the signed certificate name exactly what this run asked
+# for? A wait that returned too early, or a Secret written by another Certificate, would
+# otherwise be copied silently. openssl reads the public half from stdin.
+- name: Read the names the signed certificate really carries
+  ansible.builtin.command:
+    argv: [openssl, x509, -noout, -ext, subjectAltName]
+    stdin: "{{ ((_vm_cert_secret.stdout | from_json).data)['tls.crt'] | b64decode }}"
+  delegate_to: "{{ vm_certificate_control_host }}"
+  become: false
+  run_once: true
+  register: _vmc_san
+  check_mode: false
+  changed_when: false
+  when: _vm_cert_secret.rc == 0
+
+- name: Fail loudly if the certificate names something else
+  ansible.builtin.assert:
+    that: _vmc_san_found | sort == _vmc_san_wanted | sort
+    fail_msg: >-
+      Secret {{ vm_certificate_namespace }}/{{ vm_certificate_name | replace('.', '-') }}-tls
+      carries {{ _vmc_san_found | sort | join(', ') }}, this run asked for
+      {{ _vmc_san_wanted | sort | join(', ') }}. Nothing was written. Either
+      cert-manager has not reissued yet (kubectl -n {{ vm_certificate_namespace }}
+      describe certificate {{ vm_certificate_name | replace('.', '-') }}) or
+      another Certificate writes the same Secret.
+    success_msg: "The signed certificate names exactly {{ _vmc_san_wanted | sort | join(', ') }}."
+  vars:
+    _vmc_san_found: >-
+      {{ _vmc_san.stdout | regex_findall('(?:DNS|IP Address):([^,\s]+)') | unique }}
+    _vmc_san_wanted: >-
+      {{ ([vm_certificate_name] + vm_certificate_extra_names + vm_certificate_ip_addresses) | unique }}
+  run_once: true
+  when: _vm_cert_secret.rc == 0
+
+- name: Create the directories the files go in
+  ansible.builtin.file:
+    path: "{{ item.dest | dirname }}"
+    state: directory
+    owner: "{{ item.owner | default(omit) }}"
+    group: "{{ item.group | default(omit) }}"
+    mode: "{{ item.dir_mode | default('0750') }}"
+  loop: "{{ vm_certificate_files }}"
+  loop_control:
+    label: "{{ item.dest | dirname }}"
+  when: _vm_cert_secret.rc == 0
+
+# no_log, because `content` is the private key and a diff would print it. The cost is that a
+# change shows as "changed" without saying which file.
+# owner and group are omitted rather than defaulted to root, so a run without privileges (the
+# hypervisor example) is not asked to chown.
+# The handler reloads the service once, and only if a file changed.
+- name: Write the certificate material
+  ansible.builtin.copy:
+    content: "{{ _vm_cert[item.content] }}"
+    dest: "{{ item.dest }}"
+    owner: "{{ item.owner | default(omit) }}"
+    group: "{{ item.group | default(omit) }}"
+    mode: "{{ item.mode | default('0640') }}"
+  loop: "{{ vm_certificate_files }}"
+  no_log: true
+  notify: Reload the service using the certificate
+  when: _vm_cert_secret.rc == 0
+
+- name: Say what was written
+  ansible.builtin.debug:
+    msg: >-
+      {{ vm_certificate_name }}
+      ({{ ([vm_certificate_name] + vm_certificate_extra_names + vm_certificate_ip_addresses) | join(', ') }})
+      → {{ vm_certificate_files | map(attribute='dest') | join(', ') }}
+  when: _vm_cert_secret.rc == 0

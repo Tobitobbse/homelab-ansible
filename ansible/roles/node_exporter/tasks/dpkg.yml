@@ -1,0 +1,89 @@
+# roles/node_exporter: node_exporter with textfile collectors for installed packages and failed units. See the role's README.md.
+---
+
+# Without the textfile collector the file would be written where nothing reads it.
+- name: Refuse to collect packages without a textfile directory to report into
+  ansible.builtin.assert:
+    that:
+      - node_exporter_textfile_dir is defined
+      - node_exporter_textfile_dir | length > 0
+      - "'textfile' in node_exporter_collectors_enable"
+    fail_msg: >-
+      The package collector needs node_exporter's textfile collector. Either node_exporter_textfile_dir is unset or 'textfile' is missing from
+      node_exporter_collectors_enable. Without it the file would be written where nothing reads it, and nothing would say so.
+    success_msg: "textfile collector on, reporting into {{ node_exporter_dpkg_metrics_file }}"
+
+- name: Install the package collector
+  ansible.builtin.copy:
+    src: node-exporter-dpkg.py
+    dest: "{{ node_exporter_dpkg_script }}"
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Restart node-exporter-dpkg timer
+
+- name: Install the package collector's systemd service
+  ansible.builtin.template:
+    src: node-exporter-dpkg.service.j2
+    dest: /etc/systemd/system/node-exporter-dpkg.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart node-exporter-dpkg timer
+
+- name: Install the package collector's systemd timer
+  ansible.builtin.template:
+    src: node-exporter-dpkg.timer.j2
+    dest: /etc/systemd/system/node-exporter-dpkg.timer
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart node-exporter-dpkg timer
+
+- name: Enable and start the package timer
+  ansible.builtin.systemd_service:
+    name: node-exporter-dpkg.timer
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: not ansible_check_mode
+
+- name: Apply a pending change before proving anything about it
+  ansible.builtin.meta: flush_handlers
+
+- name: Run the package collector once, now
+  ansible.builtin.systemd_service:
+    name: node-exporter-dpkg.service
+    state: started
+  when: not ansible_check_mode
+  changed_when: false
+  failed_when: false
+
+- name: Read back what the collector wrote
+  ansible.builtin.slurp:
+    src: "{{ node_exporter_dpkg_metrics_file }}"
+  register: _dpkg_prom
+  when: not ansible_check_mode
+  failed_when: false
+
+# Three independent checks: the success flag, a plausible number of source packages, and a package every Ubuntu host has (openssh). A blind collector would read like a host with nothing installed.
+- name: Refuse to leave behind a package collector that could not read dpkg
+  ansible.builtin.assert:
+    that:
+      - _dpkg_prom.content is defined
+      - (_dpkg_prom.content | b64decode).splitlines() | select('match', '^node_dpkg_collector_success 1$') | list | length == 1
+      - (_dpkg_prom.content | b64decode).splitlines() | select('match', '^node_dpkg_source_info\{') | list | length > 50
+      - (_dpkg_prom.content | b64decode).splitlines() | select('match', '^node_dpkg_source_info\{source="openssh"') | list | length == 1
+    fail_msg: >-
+      {{ node_exporter_dpkg_metrics_file }} does not say that dpkg was read (success line missing, fewer than 50 source packages, or no openssh).
+      Look at `systemctl status node-exporter-dpkg.service` and `journalctl -u node-exporter-dpkg`. A missing or blind file reads in Prometheus
+      like a host with nothing installed.
+    success_msg: "{{ (_dpkg_prom.content | b64decode).splitlines() | select('match', '^node_dpkg_sources ') | list | first }}"
+  when: not ansible_check_mode
+
+- name: Say what the dry run could not measure
+  ansible.builtin.debug:
+    msg: >-
+      --check: the package collector is not installed here yet, so nothing read this machine's dpkg database. A real run reads it once and refuses
+      to finish when it cannot.
+  when: ansible_check_mode

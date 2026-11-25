@@ -1,0 +1,26 @@
+# roles/artifact_proxy_gate: lets a host pull through a caching proxy only after an anonymous client proved the proxy serves every declared repository. See the role's README.md.
+---
+
+# Interpreter that runs the checker on the target.
+artifact_proxy_gate_python: "python3"
+
+# Seconds per request.
+artifact_proxy_gate_timeout: 15
+
+# On: also read every declared repository, not only the listing. Slower, catches a repository that is listed but broken.
+artifact_proxy_gate_probe: false
+
+# Off turns the gate into a report.
+artifact_proxy_gate_required: true
+
+# Path of a netrc file with the reader login when the proxy is not anonymous.
+artifact_proxy_gate_netrc: ""
+
+# Only used in the failure message: which client would have been switched.
+artifact_proxy_gate_consumer: "a client"
+# The proxy product; selects the checker below. Empty stops the gate with a message.
+artifact_proxy_flavor: ""
+# Flavor -> checker script in files/. Each checker answers 0 (complete), 1 (missing) or 2 (could
+# not measure).
+artifact_proxy_gate_checkers:
+  artifactory: check-anonymous-repos.py

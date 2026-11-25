@@ -1,0 +1,64 @@
+# roles/loki: Loki as a log store through helm_release. See the role's README.md.
+{% set _repo = loki_image.split('@')[0].rsplit(':', 1)[0].split('/', 1) %}
+# One process serves reads and writes; the caches, gateway, canary and the scalable read and
+# write targets are off. That is the chart's smallest layout.
+deploymentMode: Monolithic
+gateway:      {enabled: false}
+chunksCache:  {enabled: false}
+resultsCache: {enabled: false}
+lokiCanary:   {enabled: false}
+test:         {enabled: false}
+backend:      {replicas: 0}
+read:         {replicas: 0}
+write:        {replicas: 0}
+sidecar:      {rules: {enabled: false}}
+rbac:         {namespaced: true}
+serviceAccount: {automountServiceAccountToken: false}
+defaults:     {automountServiceAccountToken: false}
+# The image is split into registry, repository, tag and digest from loki_image.
+loki:
+  image:
+    registry: {{ _repo[0] }}
+    repository: {{ _repo[1] }}
+    tag: {{ loki_image.split('@')[0].rsplit(':', 1)[1] }}
+    digest: {{ loki_image.split('@')[1] }}
+  # Loki's single-tenant mode: no tenant header, and no authentication of its own. Reach it only
+  # from inside the cluster, or put an authenticating proxy in front.
+  auth_enabled: false
+  commonConfig: {replication_factor: 1}
+  # No usage reporting.
+  analytics: {reporting_enabled: false}
+  storage:
+    type: filesystem
+    filesystem: {chunks_directory: /var/loki/chunks}
+  # The index schema starts at the date in `from`; changing the schema later means adding a
+  # period with a new date, never editing this one.
+  schemaConfig:
+    configs:
+      - {from: "2024-01-01", store: tsdb, object_store: filesystem, schema: v13,
+         index: {prefix: loki_index_, period: 24h}}
+  ingester:
+    chunk_encoding: gzip
+    wal: {flush_on_shutdown: true}
+  limits_config:
+    reject_old_samples: true
+    # Refuse samples older than a week: a shipper replaying a backlog cannot fill the volume with
+    # logs that retention would delete at once.
+    reject_old_samples_max_age: 168h
+    retention_period: {{ loki_retention_hours }}h
+    # A longer retention for matching streams; see loki_retention_login_idents.
+    retention_stream:
+      - {selector: '{ident=~"{{ loki_retention_login_idents }}"}', priority: 2, period: {{ loki_retention_login_hours }}h}
+  # Retention is enforced by the compactor. The delete delay leaves a window to notice a
+  # wrong setting before data is gone.
+  compactor:
+    working_directory: /var/loki/compactor
+    retention_enabled: true
+    delete_request_store: filesystem
+    retention_delete_delay: 2h
+# Pinned to loki_node when it is set: a node-local volume cannot move between nodes.
+singleBinary:
+  replicas: 1
+  resources: {{ loki_resources | to_json }}
+  nodeSelector: {{ ({'kubernetes.io/hostname': loki_node} if loki_node | length > 0 else {}) | to_json }}
+  persistence: {size: {{ loki_volume_size }}, storageClass: {{ loki_storage_class }}}

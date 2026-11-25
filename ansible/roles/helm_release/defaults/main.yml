@@ -1,0 +1,26 @@
+# roles/helm_release: an idempotent helm upgrade --install that compares the deployed chart, version and values before it changes anything. See the role's README.md.
+
+# Required: release name, chart, repository URL and an exact chart version.
+helm_release_name: ""
+
+helm_release_chart: ""
+
+helm_release_repo: ""
+
+helm_release_version: ""
+
+helm_release_namespace: "default"
+helm_release_create_namespace: true
+
+# Optional values file; it is compared with the live values to decide whether an upgrade is needed.
+helm_release_values_file: ""
+
+# Set by a caller that renders the values file during the run, so check mode can still report a difference.
+helm_release_values_rendered_changed: false
+
+# Wait for the rollout and roll back on failure (`--atomic`).
+helm_release_wait: true
+helm_release_timeout: "5m"
+
+# Extra `key=value` pairs passed as --set.
+helm_release_set: []

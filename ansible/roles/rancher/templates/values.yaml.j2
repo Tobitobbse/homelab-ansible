@@ -1,0 +1,22 @@
+# roles/rancher: Rancher through helm_release. See the role's README.md.
+
+# The name the ingress answers to and the name written into certificates and agents.
+hostname: "{{ rancher_hostname }}"
+
+bootstrapPassword: "{{ rancher_bootstrap_password }}"
+
+replicas: {{ rancher_replicas }}
+
+# tls.source decides who issues the certificate: "rancher" (Rancher's own CA), "letsEncrypt"
+# or "secret" (you provide it). A requested certificate needs cert-manager on this cluster.
+ingress:
+  tls:
+    source: "{{ rancher_tls_source }}"
+
+# No usage reporting.
+telemetry: false
+
+resources: {{ rancher_resources | default({}) | to_json }}
+
+# With more than one replica, spread them over nodes when possible, but still schedule on one.
+antiAffinity: preferred

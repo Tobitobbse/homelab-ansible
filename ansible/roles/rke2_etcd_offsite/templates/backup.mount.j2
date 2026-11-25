@@ -1,0 +1,12 @@
+# roles/rke2_etcd_offsite: a copy of the RKE2 etcd snapshots off the cluster. See the role's README.md.
+[Unit]
+Description=NFS export for the etcd offsite copy
+
+# Soft mount with bounded retries, so an unreachable server ends in an error the run reports instead of a hung root process.
+# The mount is noexec, nosuid and nodev: it holds data only.
+[Mount]
+What={{ rke2_etcd_offsite_nfs_server }}:{{ rke2_etcd_offsite_nfs_path }}
+Where={{ rke2_etcd_offsite_mount }}
+Type=nfs4
+Options=nfsvers=4.2,soft,timeo=100,retrans=3,noexec,nosuid,nodev
+TimeoutSec=90

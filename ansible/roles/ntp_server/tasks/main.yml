@@ -1,0 +1,147 @@
+# roles/ntp_server: a chrony that also SERVES the local network.
+# Devices that can only do SNTP need a server on the local network. Put it on a machine that does not
+# depend on the systems whose clocks it sets.
+# A running unit proves nothing here, so the role ends by asking the server for the time from the
+# control node, across the network its clients will use.
+---
+
+- name: Install chrony
+  ansible.builtin.apt:
+    name: chrony
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  notify: Restart chrony
+
+# chrony and systemd-timesyncd both want UDP 123. The chrony package disables timesyncd on
+# install, but a host that had it enabled by hand would end up with two daemons fighting.
+# Not installed on most hosts, and that is fine.
+- name: Make sure systemd-timesyncd is not competing for the socket
+  ansible.builtin.systemd:
+    name: systemd-timesyncd
+    enabled: false
+    state: stopped
+    masked: true
+  failed_when: false
+
+# The drop-in below is only read if the shipped chrony.conf says so, and the configured servers
+# only ADD to the sources that config brings. Both are assumptions about a file this role does
+# not own, so both are checked; if a future release changes either, the run stops instead of
+# writing a file nobody reads.
+# The stat comes first because of --check: where chrony is not installed yet the install is only
+# simulated, chrony.conf does not exist, and slurping it would abort the dry run for a reason
+# that says nothing about the real state. Read-only, so it runs in --check.
+- name: Look for the shipped chrony.conf
+  ansible.builtin.stat:
+    path: /etc/chrony/chrony.conf
+  register: _chrony_main_stat
+  check_mode: false
+
+- name: Explain the skipped config checks in a dry run
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }}: /etc/chrony/chrony.conf does not exist yet —
+      chrony would be installed by this run. The dry run therefore cannot check
+      its confdir and pool lines; the real run will.
+  when: ansible_check_mode and not _chrony_main_stat.stat.exists
+
+- name: Read the shipped chrony.conf
+  ansible.builtin.slurp:
+    src: /etc/chrony/chrony.conf
+  register: _chrony_main
+  when: _chrony_main_stat.stat.exists
+
+# Without the confdir line the drop-in would be ignored and the host would silently NOT serve.
+- name: Fail loudly if chrony does not read /etc/chrony/conf.d
+  ansible.builtin.assert:
+    that: "'confdir /etc/chrony/conf.d' in (_chrony_main.content | default('') | b64decode)"
+    fail_msg: >-
+      /etc/chrony/chrony.conf on {{ inventory_hostname }} has no
+      'confdir /etc/chrony/conf.d' line, so the drop-in this role writes would be
+      ignored and the host would silently NOT serve time. Add the confdir line to
+      the main config, or extend this role to manage chrony.conf itself.
+  when: _chrony_main_stat.stat.exists or not ansible_check_mode
+
+# The drop-in adds only the listed servers on the assumption that the main config supplies a
+# pool. If that is wrong the host would run on the listed servers with no fallback.
+- name: Fail loudly if the shipped chrony.conf brings no upstream sources
+  ansible.builtin.assert:
+    that: (_chrony_main.content | default('') | b64decode) is search('(?m)^\\s*(pool|server)\\s+\\S')
+    fail_msg: >-
+      /etc/chrony/chrony.conf on {{ inventory_hostname }} contains no pool or
+      server line. This role's drop-in deliberately adds only the upstream servers,
+      on the assumption that the main config supplies the Debian pool — that
+      assumption is now wrong, and the host would run on two servers with no
+      fallback. Add the pool back to ntp_server_upstream_pools.
+  when: _chrony_main_stat.stat.exists or not ansible_check_mode
+
+- name: Configure chrony as a time server
+  ansible.builtin.template:
+    src: ntp-server.conf.j2
+    dest: /etc/chrony/conf.d/10-ntp-server.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart chrony
+
+- name: Enable chrony
+  ansible.builtin.systemd:
+    name: chrony
+    enabled: true
+    state: started
+
+# Apply a pending restart now, so the verification below measures the new configuration.
+- name: Apply pending restart before verifying
+  ansible.builtin.meta: flush_handlers
+
+# A service that is "active" proves nothing: chrony starts happily with a config that serves no
+# one. A socket bound beyond localhost is evidence.
+- name: Read the listening UDP sockets
+  ansible.builtin.command: ss -lun
+  register: _ntp_sockets
+  check_mode: false
+  changed_when: false
+
+- name: Report the socket state in a dry run
+  ansible.builtin.debug:
+    msg: "{{ inventory_hostname }}: UDP 123 listeners → {{ _ntp_sockets.stdout_lines | select('search', ':123') | list }}"
+
+- name: Assert that chrony actually answers on the network, not just on loopback
+  ansible.builtin.assert:
+    that: >-
+      _ntp_sockets.stdout_lines
+      | select('search', ':123')
+      | reject('search', '127.0.0.1:123')
+      | list | length > 0
+    fail_msg: >-
+      chrony on {{ inventory_hostname }} is running but has no UDP 123 socket
+      outside loopback. The `allow` directive is what makes it bind publicly —
+      check /etc/chrony/conf.d/10-ntp-server.conf.
+  when: not ansible_check_mode
+
+# A bound socket is still not a service. This asks the server the real question from the control
+# node. It also waits for the restart above to settle: a restarted chronyd has thrown away its
+# samples and answers from its `local stratum` fallback until it has its upstream back.
+# --max-stratum turns that into a retry, and after retries x delay seconds into a failure that
+# names the cause.
+# In a dry run nothing was restarted and chrony may not even be installed, so it measures once,
+# reports, and is only fatal when the run actually changed something.
+- name: Ask the server for the time from the control node
+  ansible.builtin.command:
+    cmd: >-
+      {{ role_path }}/files/ntp_probe.py
+      --max-stratum {{ ntp_server_local_stratum }}
+      {{ node_ip | default(ansible_host) | default(inventory_hostname) }}
+  delegate_to: localhost
+  become: false
+  register: _ntp_probe
+  check_mode: false
+  changed_when: false
+  retries: "{{ ntp_server_probe_retries }}"
+  delay: "{{ ntp_server_probe_delay }}"
+  until: _ntp_probe.rc == 0 or ansible_check_mode
+  failed_when: _ntp_probe.rc != 0 and not ansible_check_mode
+
+- name: Report what the server answered
+  ansible.builtin.debug:
+    msg: "{{ _ntp_probe.stdout }}"

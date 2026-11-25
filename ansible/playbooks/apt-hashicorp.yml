@@ -1,0 +1,11 @@
+# playbooks/apt-hashicorp.yml: the HashiCorp apt repository on the hosts that need it.
+# Run it with --check --diff first; the role verifies the vendor key against a pinned fingerprint.
+---
+
+# Idempotent, so it serves for the first setup and for repairing a broken source list alike.
+- name: Repair the HashiCorp package source
+  hosts: control
+  become: true
+
+  roles:
+    - role: apt_hashicorp

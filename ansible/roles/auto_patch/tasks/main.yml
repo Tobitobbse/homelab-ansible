@@ -1,0 +1,134 @@
+# roles/auto_patch: unattended security updates, proven through apt-config, plus a patch-age metric. See the role's README.md.
+---
+# update-notifier-common provides the reboot-required flag the collector and the reboot logic read.
+- name: Install unattended-upgrades
+  ansible.builtin.apt:
+    name: [unattended-upgrades, update-notifier-common]
+    state: present
+    update_cache: true
+
+- name: Configure which origins may install themselves
+  ansible.builtin.template:
+    src: 50unattended-upgrades.j2
+    dest: /etc/apt/apt.conf.d/50unattended-upgrades
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Turn the periodic run on
+  ansible.builtin.template:
+    src: 20auto-upgrades.j2
+    dest: /etc/apt/apt.conf.d/20auto-upgrades
+    owner: root
+    group: root
+    mode: "0644"
+
+# The package configuration alone does nothing; apt-daily and apt-daily-upgrade are the timers that start the runs.
+- name: Enable the timers that actually do the work
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+  loop:
+    - apt-daily.timer
+    - apt-daily-upgrade.timer
+
+# apt-config dump prints the merged configuration. A syntax error in a file under apt.conf.d is ignored silently, so the proof is what apt parsed, not what was written.
+- name: Read back what apt really understood
+  ansible.builtin.command:
+    cmd: apt-config dump
+  register: auto_patch_dump
+  changed_when: false
+  check_mode: false
+
+- name: Report the patch settings in a dry run
+  ansible.builtin.debug:
+    msg: >-
+      {{ auto_patch_dump.stdout_lines | select('search', 'Periodic::Unattended-Upgrade|Automatic-Reboot') | list }}
+  when: ansible_check_mode
+
+- name: Fail unless apt agrees that unattended upgrades are on
+  ansible.builtin.assert:
+    that:
+      - "'APT::Periodic::Unattended-Upgrade \"1\";' in auto_patch_dump.stdout"
+    fail_msg: >-
+      apt-config does not report unattended upgrades as enabled. A syntax error
+      in /etc/apt/apt.conf.d is ignored without a word, and the machine would
+      keep looking configured while patching nothing. `apt-config dump | grep
+      Periodic` on the host shows what it really read.
+    quiet: true
+  when: not ansible_check_mode
+
+# The metric is only useful where node_exporter reads it, so the directory must already exist (apply roles/node_exporter first).
+- name: Look for node_exporter's textfile directory
+  ansible.builtin.stat:
+    path: "{{ auto_patch_age_metrics_file | dirname }}"
+  register: auto_patch_textfile_dir
+  check_mode: false
+
+- name: Refuse to write the patch age where node_exporter does not read
+  ansible.builtin.assert:
+    that:
+      - auto_patch_textfile_dir.stat.isdir | default(false)
+    fail_msg: >-
+      {{ auto_patch_age_metrics_file | dirname }} does not exist on {{ inventory_hostname }}.
+      roles/node_exporter creates it (apply roles/node_exporter to this host); run that first.
+    quiet: true
+
+# The three install tasks notify one handler; the timer restarts once however many of them changed.
+- name: Install the patch-age collector
+  ansible.builtin.copy:
+    src: patch-age.sh
+    dest: "{{ auto_patch_age_script }}"
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Restart the patch-age timer
+
+- name: Install the collector's service unit
+  ansible.builtin.template:
+    src: patch-age.service.j2
+    dest: /etc/systemd/system/patch-age.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart the patch-age timer
+
+- name: Install the collector's timer unit
+  ansible.builtin.template:
+    src: patch-age.timer.j2
+    dest: /etc/systemd/system/patch-age.timer
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart the patch-age timer
+
+# Handlers normally run at the end of the play. Flushing them here makes the proof below test the new collector.
+- name: Apply a pending collector change before proving anything about it
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable the collector's timer
+  ansible.builtin.systemd_service:
+    name: patch-age.timer
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: not ansible_check_mode
+
+# Counting the series proves the whole path: unit, sandbox, script and output file.
+- name: Run the collector once, now, and read back what it wrote
+  ansible.builtin.shell:
+    cmd: systemctl start patch-age.service && grep -c '^patch_age_' "{{ auto_patch_age_metrics_file }}"
+  register: auto_patch_age_probe
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Fail unless all three series are in the file
+  ansible.builtin.assert:
+    that:
+      - auto_patch_age_probe.stdout | trim == '3'
+    fail_msg: >-
+      The patch-age collector did not write its three series ({{ auto_patch_age_probe.stdout | default('no output') }}).
+      `systemctl status patch-age.service` on the host says why.
+    quiet: true
+  when: not ansible_check_mode

@@ -1,0 +1,14 @@
+# roles/qdevice_witness: a corosync QDevice witness for a two-node Proxmox VE cluster. See the role's README.md.
+---
+
+qdevice_witness_packages:
+  - corosync-qnetd
+
+# Whose root keys to authorize. Every current node needs access, not one: PVE runs the setup
+# again during cluster changes, from whichever node is asked.
+qdevice_witness_cluster_nodes: "{{ groups['hypervisors'] }}"
+
+# The shared authorized_keys of the PVE cluster. Every node's root public key is in there with
+# the comment root@<nodename>, which is how the keys are picked out. Read from the first node;
+# pmxcfs makes it identical on all.
+qdevice_witness_cluster_authorized_keys: /etc/pve/priv/authorized_keys

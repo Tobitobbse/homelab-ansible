@@ -1,0 +1,5 @@
+# Git aliases, included from /etc/gitconfig by roles/common. On a machine of your own:
+#   git config --global include.path /path/to/repository/git-aliases.gitconfig
+[alias]
+  st = status --short --branch
+  lg = log --oneline --graph --decorate --max-count=25

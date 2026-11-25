@@ -1,0 +1,28 @@
+# roles/common: base setup of an Ubuntu VM: disk growth, a data disk found by its stable id, sshd hardening with guards. See the role's README.md.
+---
+- name: Data disk decision, one host per case, against stub tools
+  hosts: all
+  gather_facts: false
+  environment:
+    PATH: "{{ case_dir }}/bin"
+  tasks:
+    - name: Run the task file under test and record how it ended
+      block:
+        - name: The task file under test
+          ansible.builtin.include_tasks: "{{ tasks_file }}"
+
+        - name: The mount tasks under test (cases that name a mount_file)
+          ansible.builtin.include_tasks: "{{ mount_file }}"
+          when: mount_file is defined
+
+        - name: Record the outcome
+          ansible.builtin.debug:
+            msg: "TEST-OUTCOME {{ {'outcome': 'ok', 'verdict': _data_disk_verdict | default(none), 'reason': _data_disk_reason | default(none)} | to_json }}"
+      rescue:
+        - name: Record the failure
+          ansible.builtin.debug:
+            msg: >-
+              TEST-OUTCOME {{ {'outcome': 'failed', 'task': ansible_failed_task.name | default(''),
+                  'msg': ansible_failed_result.msg | default(''),
+                  'verdict': _data_disk_verdict | default(none),
+                  'reason': _data_disk_reason | default(none)} | to_json }}

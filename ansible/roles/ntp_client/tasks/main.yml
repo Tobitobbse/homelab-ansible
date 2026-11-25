@@ -1,0 +1,141 @@
+# roles/ntp_client: take the time from the local servers as well.
+# Adds the hosts of the group time_servers to chrony's sources and then asks chronyd whether it
+# really reaches and believes them. The package's own source list is left in place, and a running
+# unit says nothing about synchronisation, so the read-back asks chronyd about its sources.
+---
+
+# A server pointed at the local servers would take time from itself or another local server. Two
+# servers feeding each other drift together and neither notices; servers take their time
+# upstream (see ntp_server).
+- name: Refuse to run on a host that serves time itself
+  ansible.builtin.assert:
+    that: inventory_hostname not in groups['time_servers']
+    fail_msg: >-
+      {{ inventory_hostname }} is in time_servers. Pointing it at the local time
+      servers would make it take time from itself or another local server — two
+      servers feeding each other drift together, and neither notices. Servers
+      get their time upstream, in roles/ntp_server.
+    quiet: true
+
+# An empty list would write a sources file without a server, and the read-back would have
+# nothing to check.
+- name: Refuse to write an empty source list
+  ansible.builtin.assert:
+    that: ntp_client_servers | length > 0
+    fail_msg: >-
+      ntp_client_servers is empty — the inventory group time_servers has no hosts
+      with a node_ip. The sources file would be written without a single server
+      and the read-back would have nothing to check.
+    quiet: true
+
+- name: Install chrony
+  ansible.builtin.apt:
+    name: chrony
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+# The drop-in is only read if the shipped chrony.conf carries a sourcedir line for its
+# directory. That is an assumption about a file this role does not own, so it is checked. The
+# stat comes first for --check: on a host without chrony the install is only simulated and
+# slurping a file that does not exist would fail the dry run for an unrelated reason.
+# Read-only, so it runs in --check.
+- name: Look for the shipped chrony.conf
+  ansible.builtin.stat:
+    path: /etc/chrony/chrony.conf
+  register: _ntpc_main_stat
+  check_mode: false
+
+- name: Explain the skipped config check in a dry run
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }}: /etc/chrony/chrony.conf does not exist yet —
+      chrony would be installed by this run. The dry run cannot check its
+      sourcedir line; the real run will.
+  when: ansible_check_mode and not _ntpc_main_stat.stat.exists
+
+- name: Read the shipped chrony.conf
+  ansible.builtin.slurp:
+    src: /etc/chrony/chrony.conf
+  register: _ntpc_main
+  when: _ntpc_main_stat.stat.exists
+
+- name: Fail loudly if chrony does not read the sources directory
+  ansible.builtin.assert:
+    that: >-
+      (_ntpc_main.content | default('') | b64decode)
+      is search('(?m)^\\s*sourcedir\\s+(.*\\s)?' ~ (ntp_client_sources_file | dirname | regex_escape) ~ '/?(\\s|$)')
+    fail_msg: >-
+      /etc/chrony/chrony.conf on {{ inventory_hostname }} has no
+      'sourcedir {{ ntp_client_sources_file | dirname }}' line, so
+      {{ ntp_client_sources_file }} would be written and never read — the host
+      would keep its old sources and this run would look successful. Add the
+      sourcedir line to the main config, or extend this role to manage it.
+    quiet: true
+  when: _ntpc_main_stat.stat.exists or not ansible_check_mode
+
+# sourcedir files may only hold server/pool/peer lines and comments, and every line must end in
+# a newline; the trailing one is load-bearing.
+- name: Add the local time servers to chrony's sources
+  ansible.builtin.copy:
+    dest: "{{ ntp_client_sources_file }}"
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      {% for server in ntp_client_servers %}
+      server {{ server }} iburst
+      {% endfor %}
+  register: _ntpc_sources
+
+- name: Enable chrony
+  ansible.builtin.systemd:
+    name: chrony
+    enabled: true
+    state: started
+
+# A task rather than a handler plus flush_handlers: the read-back must measure the new file, and
+# "when the file changed" says that more plainly. `reload sources` re-reads only the sources
+# files. No restart: a restart throws away every sample and re-arms `makestep`, which may then
+# step the clock instead of slewing it.
+- name: Reload chrony's sources so the read-back measures the new file
+  ansible.builtin.command: chronyc reload sources
+  changed_when: true
+  when: _ntpc_sources is changed
+
+# The check that counts: not "is the unit active", not "is the line in the file", but chronyd
+# itself reporting that the servers answer, still have an upstream and agree with this clock.
+# The script runs as root (the play has become: true), which lets it use `chronyc selectdata`,
+# a command that only answers over chronyd's unix socket. Without it '?' cannot be told apart
+# from "unreachable", and the script says so instead of guessing.
+# In a dry run the sources file was not written, so "not a source" is the expected answer:
+# measure once and report instead of waiting out the whole window.
+- name: Ask chronyd whether it reaches and believes the local servers
+  ansible.builtin.script:
+    cmd: >-
+      chrony_sources_check.py
+      --max-offset {{ ntp_client_max_offset }}
+      --max-stratum {{ ntp_client_max_stratum }}
+      {{ ntp_client_servers | join(' ') }}
+    executable: python3
+  register: _ntpc_check
+  check_mode: false
+  changed_when: false
+  retries: "{{ ntp_client_verify_retries }}"
+  delay: "{{ ntp_client_verify_delay }}"
+  until: _ntpc_check.rc == 0 or ansible_check_mode
+  failed_when: _ntpc_check.rc != 0 and not ansible_check_mode
+
+- name: Report what chronyd says
+  ansible.builtin.debug:
+    msg: "{{ _ntpc_check.stdout_lines }}"
+
+- name: Explain the dry-run result
+  ansible.builtin.debug:
+    msg: >-
+      Dry run: {{ ntp_client_sources_file }} was not really written, so chronyd
+      cannot know the servers yet and the PROBLEM lines above are expected. The
+      real run reloads the sources and waits up to
+      {{ (ntp_client_verify_retries | int) * (ntp_client_verify_delay | int) }} s
+      for them to be used.
+  when: ansible_check_mode and _ntpc_check.rc != 0

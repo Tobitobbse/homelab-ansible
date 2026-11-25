@@ -1,0 +1,17 @@
+#!/bin/sh
+# roles/host_firewall: an nftables input allowlist that cannot lock out the SSH session applying it. See the role's README.md.
+# Plain sh and no `set -e`: every step is attempted, because a rollback that stops half way is worse than one that logs an error.
+set -u
+dir=/etc/host-firewall
+
+# A previous ruleset exists: put it back. Otherwise this was the first ruleset and the safe state is no ruleset at all.
+if [ -s "$dir/ruleset.nft.previous" ]; then
+  cp "$dir/ruleset.nft.previous" "$dir/ruleset.nft"
+  /usr/sbin/nft -f "$dir/ruleset.nft"
+  logger -t host-firewall "rolled back to the previous ruleset: no new SSH connection confirmed the last change"
+else
+  /usr/sbin/nft delete table inet host_firewall 2>/dev/null
+  rm -f "$dir/ruleset.nft"
+  systemctl disable host-firewall.service
+  logger -t host-firewall "rolled back to NO ruleset: no new SSH connection confirmed the first one"
+fi

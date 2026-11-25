@@ -1,0 +1,95 @@
+# roles/haproxy_lb: a HAProxy and keepalived pair with one virtual address, never taken down before the pair has settled. See the role's README.md.
+
+haproxy_packages:
+  - haproxy
+  - keepalived
+
+# VRRP, the protocol behind the floating address. Both nodes send small "I am alive, my priority
+# is N" packets. The highest priority wins and claims the VIP; the loser stays silent. When the
+# winner stops sending, the loser notices within about three advertisement intervals and takes
+# over, announcing the move by gratuitous ARP so switches and clients update at once.
+# The router id must be unique among VRRP groups on the same network segment.
+haproxy_vrrp_router_id: 10
+# With one second, the backup takes over after about three missed advertisements (RFC 5798):
+# fast enough that a kubectl command retries through it, slow enough not to flap on a busy
+# network.
+haproxy_vrrp_advert_int: 1
+# Overridden per host: the pair's priorities live in one map in the inventory
+# (haproxy_vrrp_priorities), so both values sit next to each other, which is the point: their
+# gap must be smaller than the check penalty below.
+haproxy_vrrp_priority: 100
+
+# How far the priority drops while HAProxy is not running. This is what makes the pair fail over
+# on a SOFTWARE fault, not only on a dead machine. Without it a node whose HAProxy has crashed
+# keeps the VIP and blackholes everything, which makes an active/passive pair worse than a
+# single server.
+haproxy_vrrp_fall_weight: -60
+
+# The stats page: read-only, no login, so keep it on a private network.
+haproxy_stats_enabled: true
+haproxy_stats_port: 8404
+
+# Where the vm_certificate role puts the certificate for this listener. The listener switches to
+# TLS only if the file is actually there (see the stat in tasks/main.yml), so setting this is a
+# wish, not a requirement. /metrics lives on the same port, so encrypting the page comes almost
+# free once the certificate exists.
+haproxy_stats_tls_cert: /etc/haproxy/certs/stats.pem
+
+# Timeouts. Four hours for client and server is deliberate: `kubectl exec`, `kubectl logs -f`,
+# `kubectl port-forward` and every controller's watch are long-lived TCP streams that sit idle
+# for minutes. The short client and server timeouts of typical example configurations would cut
+# them, and the symptom is that watches "randomly" drop and operators log reconnects forever.
+# connect stays short: a backend that has not accepted the handshake in five seconds is down,
+# and pretending otherwise only delays the failover.
+haproxy_timeout_connect: "5s"
+haproxy_timeout_client: "4h"
+haproxy_timeout_server: "4h"
+
+# Which inventory groups the frontends send traffic to, named here rather than hardcoded in the
+# template so that adding a server to the inventory is the only edit required.
+# Order matters when the cluster is built: run this role after the last server has joined. A
+# joining server registers over the load balancer's name on the supervisor port, and a backend
+# list that already contains the joining server can hand its own registration back to it. The
+# health check does not prevent that: a listening port is enough to enter the rotation.
+haproxy_api_backend_group: "rke2_servers"
+haproxy_ingress_backend_group: "rke2_agents"
+
+# The VRRP wait of tasks/settle.yml. It is not part of the normal run (tasks/main.yml never
+# includes it); a reboot playbook includes it BEFORE and AFTER each load balancer's reboot, so
+# no node goes down, and the next one does not go down, until the pair is provably at rest: the
+# VIP on the higher-priority node, keepalived and HAProxy active on both, the same answer
+# several reads in a row. The decision is files/vrrp_settle.py. The numbers:
+#
+#   reads, interval   keepalived's own failover takes about three advertisement intervals, so
+#                     reads a few seconds apart are separate elections. Reads are SAMPLES, not
+#                     proof: a flap that starts and ends between two samples is not ruled out.
+#                     Make the window span at least one full cycle of the HAProxy check
+#                     (fall x interval) so a flapping check is likely to show.
+#   timeout           past it the play STOPS: a pair that has not settled in minutes is a fault,
+#                     and rebooting its other half is the wrong answer.
+#   read timeout      bounds one read (ssh plus a few short commands); without it the timeout
+#                     above would not be a bound at all, since the clock is only read between
+#                     rounds.
+#
+# The wait fails closed: a stuck or timed-out read can only stop the pass, never let it through.
+# The worst case is the deadline plus one pause plus one round with every read timed out. The
+# cleanup of a timed-out read is not bounded by any of these; a dead connection is ended by the
+# ssh keepalive settings, an outer timeout of the calling job ends the rest.
+haproxy_vrrp_settle_reads: 4
+haproxy_vrrp_settle_interval: 10
+haproxy_vrrp_settle_timeout: 300
+haproxy_vrrp_settle_read_timeout: 20
+
+# `before` (the check ahead of a reboot) or `after` (the wait behind a reboot, the default). It
+# only changes the wording and what is said is not rebooted.
+haproxy_vrrp_settle_phase: after
+
+# The rounds are capped as well as the clock: the loop recurses once per round, and a controller
+# whose clock jumped must not recurse for ever. timeout / interval rounds fit in the time, plus
+# the reads needed for a verdict, plus one.
+#
+# There is deliberately no variable for "use another probe" or "use another decider": a hook that
+# production honours is a way to loosen the check from the inventory. tasks/settle.yml pins both
+# paths to this role's files/ with set_fact. Extra variables on the command line beat that, as
+# they beat everything; whoever passes `-e` can steer the check, as they can with --skip-tags.
+haproxy_vrrp_settle_max_rounds: "{{ ((haproxy_vrrp_settle_timeout | int) / (haproxy_vrrp_settle_interval | int)) | round(0, 'ceil') | int + (haproxy_vrrp_settle_reads | int) + 1 }}"

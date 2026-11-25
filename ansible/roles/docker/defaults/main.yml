@@ -1,0 +1,25 @@
+# roles/docker defaults.
+---
+
+# The pin for the vendor's signing key, checked by apt_signing_key before it is installed.
+docker_apt_key_fingerprint: "9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
+
+# The armoured key is installed as it is; the repository entry names this file in Signed-By.
+docker_apt_keyring: /etc/apt/keyrings/docker.asc
+
+# Key and repository share one base URL from the inventory's group_vars: the vendor or a mirror.
+docker_apt_key_url: "{{ artifact_base_docker_apt }}/linux/ubuntu/gpg"
+docker_apt_uri: "{{ artifact_base_docker_apt }}/linux/ubuntu"
+
+# Extra keys merged into /etc/docker/daemon.json on top of data-root. Changing it restarts Docker.
+docker_daemon_options: {}
+
+# Set a directory on a data disk to bind-mount it over /var/lib/containerd, so the image store of
+# containerd leaves the root disk too. Empty leaves containerd where it is.
+docker_containerd_root: ""
+
+# A directory for compose projects, owned root:docker. Empty skips it.
+docker_stacks_dir: /srv/docker
+
+# Accounts added to the docker group. Membership is root-equivalent, so the list is explicit.
+docker_group_members: []

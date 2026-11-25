@@ -1,0 +1,51 @@
+# roles/log_volume: will the volume hold the logs twice (working copy and archive) plus a margin?
+# Included by prepare and activate with the du result and the volume size.
+---
+# budget = size x (100 - filesystem overhead - root reserve - journald's free-space floor) / 100.
+# If du fails, the value is -1 and the assertion below stops the run.
+- name: Work out what the volume can take and what the logs need
+  ansible.builtin.set_fact:
+    _lv_cap_du_bytes: >-
+      {{ ((_lv_cap_du.stdout | default('') | trim).split() | first | default('0'))
+         if (_lv_cap_du.rc | default(-1) in [0, 1] and ((_lv_cap_du.stdout | default('') | trim).split() | first | default('x')) is match('^[0-9]+$'))
+         else '-1' }}
+    _lv_cap_budget: >-
+      {{ ((_lv_cap_lv_bytes | int) * (100 - (log_volume_fs_overhead_percent | int) - (log_volume_fs_reserved_percent | int)
+                                       - (log_volume_journal_keep_free_percent | int)) / 100) | int }}
+
+# Needed = twice the current content (the mirror and the archive of the old directory) plus the
+# headroom. The sum is kept as text so the failure message shows every number.
+- name: Write the arithmetic down
+  ansible.builtin.set_fact:
+    _lv_cap_needed: "{{ 2 * (_lv_cap_du_bytes | int) + (log_volume_headroom_bytes | int) }}"
+    _lv_cap_text: >-
+      the volume is {{ _lv_cap_lv_bytes }} bytes; of that mke2fs keeps {{ log_volume_fs_overhead_percent }} %, root's reserve is
+      {{ log_volume_fs_reserved_percent }} % and journald's SystemKeepFree {{ log_volume_journal_keep_free_percent }} %, so
+      {{ _lv_cap_budget }} bytes (= {{ _lv_cap_lv_bytes }} x {{ 100 - (log_volume_fs_overhead_percent | int) - (log_volume_fs_reserved_percent | int) - (log_volume_journal_keep_free_percent | int) }} / 100)
+      are usable. {{ log_volume_path }} holds {{ _lv_cap_du_bytes }} bytes now and needs twice that (the working copy and the
+      archive of the old directory) plus {{ log_volume_headroom_bytes }} bytes of air: 2 x {{ _lv_cap_du_bytes }} + {{ log_volume_headroom_bytes }}
+      = {{ 2 * (_lv_cap_du_bytes | int) + (log_volume_headroom_bytes | int) }}.
+
+# Compares against the usable budget, not the raw size: the percentages above are the difference.
+- name: Refuse when the copy would not fit (the volume's real room, not its raw size)
+  ansible.builtin.assert:
+    that:
+      - (_lv_cap_du_bytes | int) >= 0
+      - (_lv_cap_lv_bytes | int) > 0
+      - (_lv_cap_needed | int) <= (_lv_cap_budget | int)
+    quiet: true
+    fail_msg: >-
+      {{ inventory_hostname }}: {{ _lv_cap_caller | default('log_volume') }} stops - the volume is too small for {{ log_volume_path }}
+      (or its size could not be read: du rc {{ _lv_cap_du.rc | default('none') }}, {{ _lv_cap_du.stdout | default('') | trim }}).
+      {{ _lv_cap_text }}
+      Enlarge the log disk or clean {{ log_volume_path }}.
+      Nothing was {{ 'copied' if (_lv_cap_caller | default('')) == 'prepare' else 'written' }}.
+  when: not ansible_check_mode
+
+# A dry run reports the verdict instead of stopping.
+- name: Say in a dry run whether the volume would be big enough
+  ansible.builtin.debug:
+    msg: >-
+      Check mode - capacity on {{ inventory_hostname }}:
+      {{ 'a real run would REFUSE: ' if ((_lv_cap_needed | int) > (_lv_cap_budget | int) or (_lv_cap_du_bytes | int) < 0) else 'fits: ' }}{{ _lv_cap_text }}
+  when: ansible_check_mode

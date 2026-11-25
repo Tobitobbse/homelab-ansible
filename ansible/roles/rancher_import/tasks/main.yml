@@ -1,0 +1,201 @@
+# roles/rancher_import: attaching a downstream cluster to Rancher. See the role's README.md.
+
+# The role runs once per cluster, in a loop of the calling play; both inputs have empty defaults
+# so that forgetting one fails here, not in the middle of an API call.
+- name: Validate that the caller supplied the required variables
+  ansible.builtin.assert:
+    that:
+      - rancher_import_name | length > 0
+      - rancher_import_kubeconfig | length > 0
+    fail_msg: >-
+      rancher_import requires rancher_import_name and
+      rancher_import_kubeconfig — see the role's defaults/main.yml.
+
+# Read-only, so it runs in --check. Nothing is registered in Rancher for a cluster that cannot
+# be reached.
+- name: Ask the target cluster's API whether it is ready
+  ansible.builtin.command:
+    argv:
+      - "{{ kubectl_bin | expanduser }}"
+      - --kubeconfig={{ rancher_import_kubeconfig | expanduser }}
+      - --request-timeout=10s
+      - get
+      - --raw
+      - /readyz
+  register: _rancher_import_readyz
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Report the target's answer in a dry run
+  ansible.builtin.debug:
+    msg: >-
+      {{ rancher_import_name }} ({{ rancher_import_kubeconfig }}):
+      rc={{ _rancher_import_readyz.rc }} {{ _rancher_import_readyz.stdout | default('') }}
+      {{ _rancher_import_readyz.stderr | default('') | truncate(200) }}
+  when: ansible_check_mode
+
+# The usual causes: the kubeconfig was never fetched, a firewall blocks the API port, or the
+# name in the kubeconfig is not in the certificate.
+- name: Refuse to register a cluster whose API does not answer
+  ansible.builtin.assert:
+    that:
+      - _rancher_import_readyz.rc == 0
+      - _rancher_import_readyz.stdout | trim == 'ok'
+    fail_msg: >-
+      {{ rancher_import_name }}: kubectl --kubeconfig {{ rancher_import_kubeconfig }}
+      get --raw /readyz gave rc={{ _rancher_import_readyz.rc }},
+      {{ _rancher_import_readyz.stderr | default('') | truncate(300) }}.
+      Nothing was created in Rancher. "no such file" = the kubeconfig was never
+      fetched (the cluster's build playbook has not run); "i/o timeout" = no
+      firewall rule from the control node to the API port; "x509" = the name in the
+      kubeconfig is not in the certificate.
+    success_msg: "{{ rancher_import_name }}'s API answers: ok."
+  when: not ansible_check_mode
+
+- name: Fail early if the Rancher admin password is missing
+  ansible.builtin.assert:
+    that:
+      - rancher_admin_password is defined
+      - rancher_admin_password | length >= 12
+    fail_msg: >-
+      Set rancher_admin_password in inventory/<yours>/group_vars/all/vault.yml. If you
+      have not changed it in the UI, it is the same as
+      rancher_bootstrap_password — but Rancher asks you to change it at the
+      first login, and after that the bootstrap value no longer authenticates.
+
+# A login token for this run only. Every task that carries it or the password has `no_log`.
+- name: Log in to the Rancher API
+  ansible.builtin.uri:
+    url: "{{ rancher_url }}/v3-public/localProviders/local?action=login"
+    method: POST
+    body_format: json
+    body:
+      username: "{{ rancher_admin_user }}"
+      password: "{{ rancher_admin_password }}"
+      responseType: json
+    validate_certs: "{{ rancher_validate_certs }}"
+    status_code: 201
+  register: _rancher_login
+  no_log: true
+
+- name: Keep the token for the rest of this role
+  ansible.builtin.set_fact:
+    _rancher_token: "{{ _rancher_login.json.token }}"
+  no_log: true
+
+# Idempotent: an existing cluster entry is reused, never duplicated.
+- name: Look for a cluster with this name
+  ansible.builtin.uri:
+    url: "{{ rancher_url }}/v3/clusters?name={{ rancher_import_name }}"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ _rancher_token }}"
+    validate_certs: "{{ rancher_validate_certs }}"
+  register: _rancher_clusters
+  no_log: true
+
+- name: Note whether it is already there
+  ansible.builtin.set_fact:
+    _rancher_cluster_exists: "{{ _rancher_clusters.json.data | length > 0 }}"
+    _rancher_cluster_id: "{{ (_rancher_clusters.json.data | first).id | default('') }}"
+
+- name: Create the cluster entry in Rancher
+  ansible.builtin.uri:
+    url: "{{ rancher_url }}/v3/clusters"
+    method: POST
+    body_format: json
+    body:
+      type: cluster
+      name: "{{ rancher_import_name }}"
+    headers:
+      Authorization: "Bearer {{ _rancher_token }}"
+    validate_certs: "{{ rancher_validate_certs }}"
+    status_code: 201
+  register: _rancher_created
+  when: not _rancher_cluster_exists
+  no_log: true
+
+- name: Remember the cluster id either way
+  ansible.builtin.set_fact:
+    _rancher_cluster_id: >-
+      {{ _rancher_created.json.id if not _rancher_cluster_exists
+         else _rancher_cluster_id }}
+
+- name: Report
+  ansible.builtin.debug:
+    msg: >-
+      {{ rancher_import_name }}:
+      {{ 'already registered as ' ~ _rancher_cluster_id
+         if _rancher_cluster_exists
+         else 'created as ' ~ _rancher_cluster_id }}
+
+# Rancher creates the token asynchronously after the cluster entry; retry until it exists.
+- name: Fetch the cluster registration token
+  ansible.builtin.uri:
+    url: "{{ rancher_url }}/v3/clusterregistrationtokens?clusterId={{ _rancher_cluster_id }}"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ _rancher_token }}"
+    validate_certs: "{{ rancher_validate_certs }}"
+  register: _rancher_regtoken
+  until: _rancher_regtoken.json.data | length > 0
+  retries: 12
+  delay: 5
+  no_log: true
+
+- name: Extract the manifest URL
+  ansible.builtin.set_fact:
+    _rancher_manifest_url: "{{ (_rancher_regtoken.json.data | first).manifestUrl }}"
+  no_log: true
+
+# Read-only. The agent manifest is applied once; a cluster that has its agent is left alone.
+- name: Check whether the cluster agent is already installed
+  ansible.builtin.command: >
+    {{ kubectl_bin | expanduser }} -n cattle-system get deployment cattle-cluster-agent
+  environment:
+    KUBECONFIG: "{{ rancher_import_kubeconfig | expanduser }}"
+  register: _cattle_agent
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+# Saved with mode 0600: the manifest embeds the registration token.
+- name: Download the registration manifest
+  ansible.builtin.get_url:
+    url: "{{ _rancher_manifest_url }}"
+    dest: "{{ helm_values_dir }}/rancher-import-{{ rancher_import_name }}.yaml"
+    mode: "0600"
+    validate_certs: "{{ rancher_validate_certs }}"
+  when: _cattle_agent.rc != 0
+
+- name: Apply the cluster agent
+  ansible.builtin.command: >
+    {{ kubectl_bin | expanduser }} apply
+    -f {{ helm_values_dir }}/rancher-import-{{ rancher_import_name }}.yaml
+  environment:
+    KUBECONFIG: "{{ rancher_import_kubeconfig | expanduser }}"
+  register: _cattle_apply
+  changed_when: "'created' in _cattle_apply.stdout or 'configured' in _cattle_apply.stdout"
+  when: _cattle_agent.rc != 0
+
+# The agent connects out to Rancher; success is Rancher saying `active`, not kubectl exiting 0.
+- name: Wait for Rancher to report the cluster as active
+  ansible.builtin.uri:
+    url: "{{ rancher_url }}/v3/clusters/{{ _rancher_cluster_id }}"
+    method: GET
+    headers:
+      Authorization: "Bearer {{ _rancher_token }}"
+    validate_certs: "{{ rancher_validate_certs }}"
+  register: _rancher_state
+  until: _rancher_state.json.state == 'active'
+  retries: "{{ (rancher_import_timeout | int / 10) | int }}"
+  delay: 10
+  no_log: true
+
+- name: Confirm
+  ansible.builtin.debug:
+    msg: >-
+      {{ rancher_import_name }} is active in Rancher.
+      Open {{ rancher_url }} — it lists `{{ rancher_import_name }}` next to
+      `local` (the Rancher cluster itself) and every other imported cluster.

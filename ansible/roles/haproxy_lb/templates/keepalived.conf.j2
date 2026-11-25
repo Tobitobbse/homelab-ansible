@@ -1,0 +1,53 @@
+#jinja2: trim_blocks: True, lstrip_blocks: True
+# keepalived configuration, rendered by Ansible. Contains the VRRP password: mode 0640, no diff.
+
+global_defs {
+    router_id {{ inventory_hostname_short }}
+
+    # Refuse to run check scripts from locations a non-root user can write.
+    enable_script_security
+    script_user root
+}
+
+# The link between the two programs: while HAProxy is not running the node's priority drops by
+# `weight`, so the peer takes the address. Two failures and two successes in a row flip it, which
+# keeps one missed check from causing a failover.
+vrrp_script chk_haproxy {
+    script "/usr/bin/pgrep -x haproxy"
+    interval {{ haproxy_keepalived_check_interval | default(3) }}
+    fall {{ haproxy_keepalived_check_fall | default(2) }}
+    rise {{ haproxy_keepalived_check_rise | default(2) }}
+    weight {{ haproxy_vrrp_fall_weight }}
+}
+
+# The highest priority is MASTER and preempts: when it comes back it takes the address home. The
+# settle wait in tasks/settle.yml relies on that and refuses configurations with nopreempt.
+vrrp_instance VI_1 {
+    state {{ 'MASTER' if (haproxy_vrrp_priority | int) == (haproxy_vrrp_priorities.values() | map('int') | max) else 'BACKUP' }}
+
+    interface {{ ansible_facts.default_ipv4.interface }}
+    virtual_router_id {{ haproxy_vrrp_router_id }}
+    priority {{ haproxy_vrrp_priority }}
+    advert_int {{ haproxy_vrrp_advert_int }}
+
+    authentication {
+        auth_type PASS
+        auth_pass {{ haproxy_vrrp_password }}
+    }
+
+    # Unicast between the peers instead of multicast, which many virtual networks drop.
+    unicast_src_ip {{ node_ip }}
+    unicast_peer {
+{% for host in groups['load_balancers'] if host != inventory_hostname %}
+        {{ hostvars[host].node_ip }}
+{% endfor %}
+    }
+
+    virtual_ipaddress {
+        {{ k8s_vip }}/{{ k8s_vip_prefix }}
+    }
+
+    track_script {
+        chk_haproxy
+    }
+}

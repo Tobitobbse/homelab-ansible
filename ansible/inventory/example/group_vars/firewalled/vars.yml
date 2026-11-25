@@ -1,0 +1,17 @@
+# What may open a connection to these hosts; everything else on the input chain is dropped
+# (roles/host_firewall). Ports a container publishes bypass it (see the role's README).
+# The SSH entry must contain the address the Ansible run itself arrives from, or the role refuses
+# to load the ruleset at all.
+host_firewall_allow:
+  - name: ssh
+    port: 22
+    sources: ["192.0.2.74"]                               # the control node
+    comment: "SSH from the control node"
+  - name: node_exporter
+    port: 9100
+    sources: ["192.0.2.0/24"]
+    comment: "metrics scrape"
+  - name: https
+    port: 443
+    sources: ["192.0.2.0/24"]
+    comment: "the application, for the local network"

@@ -1,0 +1,17 @@
+# roles/kubectl_apply: kubectl apply --server-side with a diff before and after, reporting changed only when an object changes. See the role's README.md.
+
+# Required: a name for messages. Plus exactly one of the three sources below.
+kubectl_apply_label: ""
+
+kubectl_apply_kustomization: ""
+kubectl_apply_file: ""
+kubectl_apply_manifest: ""
+
+# On for manifests that contain secrets: hides diffs and output.
+kubectl_apply_secret: false
+
+# Helper that deletes unreferenced generated ConfigMaps; used with kustomizations only.
+kubectl_apply_prune_script: "{{ repo_root }}/scripts/k8s-prune-generated.py"
+
+kubectl_apply_kubeconfig: "{{ target_kubeconfig }}"
+kubectl_apply_kubectl: "{{ kubectl_bin }}"

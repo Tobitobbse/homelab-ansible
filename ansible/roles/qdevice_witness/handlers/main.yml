@@ -1,0 +1,7 @@
+# roles/qdevice_witness: a corosync QDevice witness for a two-node Proxmox VE cluster. See the role's README.md.
+---
+# Restarts the witness daemon when its configuration changed.
+- name: Restart corosync-qnetd
+  ansible.builtin.systemd:
+    name: corosync-qnetd
+    state: restarted

@@ -1,0 +1,9 @@
+# roles/rke2_etcd_unwedge: a watchdog that frees etcd when rke2-server hangs on its own log pipe. See the role's README.md.
+---
+# Not in check mode: the unit may not exist yet.
+- name: Restart rke2-etcd-unwedge timer
+  ansible.builtin.systemd_service:
+    name: rke2-etcd-unwedge.timer
+    state: restarted
+    daemon_reload: true
+  when: not ansible_check_mode

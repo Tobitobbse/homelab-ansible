@@ -1,0 +1,13 @@
+#jinja2: trim_blocks: True, lstrip_blocks: True
+# roles/rke2_etcd_unwedge: a watchdog that frees etcd when rke2-server hangs on its own log pipe. See the role's README.md.
+[Unit]
+Description=Look every {{ rke2_etcd_unwedge_interval }} for the etcd log-pipe deadlock
+
+# Monotonic schedule with a small random delay, so a group of servers does not look at the same instant.
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec={{ rke2_etcd_unwedge_interval }}
+RandomizedDelaySec=5s
+
+[Install]
+WantedBy=timers.target

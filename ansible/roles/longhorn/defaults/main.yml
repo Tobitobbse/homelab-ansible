@@ -1,0 +1,88 @@
+# roles/longhorn: defaults. Every value is pinned in Longhorn's own Setting objects and read back
+# after the install (longhorn_pinned_settings); most equal Longhorn's own defaults and are written
+# down anyway, so a change of the chart's default cannot move them unnoticed.
+# Also read from the inventory: longhorn_version, longhorn_namespace, longhorn_replica_count,
+# longhorn_data_path, longhorn_default_class, longhorn_disk_reserved_percent.
+
+# What Longhorn does with pods of a node that went down. "do-nothing" never force-deletes a
+# pod, so a flapping node cannot cause a double-attached volume; the alternatives free the
+# workload sooner and risk two writers. Accepted: do-nothing, delete-statefulset-pod,
+# delete-deployment-pod, delete-both-statefulset-and-deployment-pod.
+longhorn_node_down_pod_deletion_policy: "do-nothing"
+
+# A drain waits while the node holds the last healthy replica of a volume.
+longhorn_node_drain_policy: "block-if-contains-last-replica"
+
+# Hard anti-affinity: two replicas of one volume never share a node. With fewer nodes than
+# replicas a volume would stay degraded; lower the replica count instead of loosening this.
+longhorn_replica_soft_anti_affinity: false
+
+# Replicas may share a disk of one node only when the node-level rule is already met.
+longhorn_replica_disk_soft_anti_affinity: true
+
+longhorn_replica_zone_soft_anti_affinity: true
+
+# No background rebalancing of replicas: data moves only when a rebuild needs it.
+longhorn_replica_auto_balance: "disabled"
+
+# After all replicas failed, Longhorn salvages the last usable one automatically.
+longhorn_auto_salvage: true
+
+longhorn_auto_delete_pod_when_volume_detached_unexpectedly: true
+
+longhorn_allow_volume_creation_with_degraded_availability: true
+
+# Rebuilds compete with the workloads for disk bandwidth. Lower this on slow disks.
+longhorn_concurrent_replica_rebuild_per_node_limit: 5
+
+longhorn_allow_recurring_job_while_volume_detached: false
+
+# A trim frees space only if the snapshots holding the old blocks are removed with it.
+longhorn_remove_snapshots_during_filesystem_trim: false
+# Weekly filesystem trim (RecurringJob), at a quiet hour of the cluster's time zone.
+longhorn_trim_cron: "0 3 * * 0"
+
+# A cordoned node gets no new replicas.
+longhorn_disable_scheduling_on_cordoned_node: true
+
+longhorn_detach_manually_attached_volumes_when_cordoned: false
+
+longhorn_node_disk_health_monitoring: true
+
+# Seconds Longhorn waits before it rebuilds a replica that went missing: short outages (a
+# reboot) do not trigger a full rebuild.
+longhorn_replica_replenishment_wait_interval: 600
+
+# 100 means no over-provisioning: the sum of the volume sizes may not exceed the disk.
+longhorn_storage_over_provisioning_percent: 100
+longhorn_storage_minimal_available_percent: 25
+
+# Longhorn refuses to uninstall while this is false; it is a confirmation, not a feature.
+longhorn_deleting_confirmation_flag: false
+
+# The keys are Longhorn's Setting names, the values what the cluster must hold after the
+# install. files/verify-settings.py compares both and fails on any difference: Longhorn
+# ignores an invalid key or value silently, so every setting is read back after the install.
+longhorn_pinned_settings:
+  node-down-pod-deletion-policy: "{{ longhorn_node_down_pod_deletion_policy }}"
+  node-drain-policy: "{{ longhorn_node_drain_policy }}"
+  replica-soft-anti-affinity: "{{ longhorn_replica_soft_anti_affinity | lower }}"
+  replica-disk-soft-anti-affinity: "{{ longhorn_replica_disk_soft_anti_affinity | lower }}"
+  replica-zone-soft-anti-affinity: "{{ longhorn_replica_zone_soft_anti_affinity | lower }}"
+  replica-auto-balance: "{{ longhorn_replica_auto_balance }}"
+  auto-salvage: "{{ longhorn_auto_salvage | lower }}"
+  auto-delete-pod-when-volume-detached-unexpectedly: "{{ longhorn_auto_delete_pod_when_volume_detached_unexpectedly | lower }}"
+  allow-volume-creation-with-degraded-availability: "{{ longhorn_allow_volume_creation_with_degraded_availability | lower }}"
+  concurrent-replica-rebuild-per-node-limit: "{{ longhorn_concurrent_replica_rebuild_per_node_limit }}"
+  allow-recurring-job-while-volume-detached: "{{ longhorn_allow_recurring_job_while_volume_detached | lower }}"
+  remove-snapshots-during-filesystem-trim: "{{ longhorn_remove_snapshots_during_filesystem_trim | lower }}"
+  disable-scheduling-on-cordoned-node: "{{ longhorn_disable_scheduling_on_cordoned_node | lower }}"
+  detach-manually-attached-volumes-when-cordoned: "{{ longhorn_detach_manually_attached_volumes_when_cordoned | lower }}"
+  node-disk-health-monitoring: "{{ longhorn_node_disk_health_monitoring | lower }}"
+  replica-replenishment-wait-interval: "{{ longhorn_replica_replenishment_wait_interval }}"
+  storage-over-provisioning-percentage: "{{ longhorn_storage_over_provisioning_percent }}"
+  storage-minimal-available-percentage: "{{ longhorn_storage_minimal_available_percent }}"
+  storage-reserved-percentage-for-default-disk: "{{ longhorn_disk_reserved_percent }}"
+  default-replica-count: "{{ longhorn_replica_count }}"
+  default-data-path: "{{ longhorn_data_path }}"
+  deleting-confirmation-flag: "{{ longhorn_deleting_confirmation_flag | lower }}"

@@ -1,0 +1,8 @@
+# roles/tang handlers.
+---
+# A changed drop-in takes effect only after systemd re-reads the units and the socket restarts.
+- name: Restart tangd.socket
+  ansible.builtin.systemd:
+    name: tangd.socket
+    daemon_reload: true
+    state: restarted

@@ -1,0 +1,26 @@
+# roles/ssh_keys: one key pair per connection on the control node; the public halves go into the key registry. See the role's README.md.
+
+# The registry is a directory in the repository: public keys are committed, so the repository stays the record of who may log in where.
+ssh_keys_registry: "{{ repo_root }}/ansible/files/authorized_keys"
+
+# The account that owns the registry directory and commits into it.
+ssh_keys_registry_owner: "{{ management_user | default('root') }}"
+
+# Part of every key's name, so a key says where it was generated.
+ssh_keys_source_host: "{{ inventory_hostname_short }}"
+
+# ssh_key_sets x ssh_key_targets: every combination gets its own key pair.
+# Each set is {local_user, remote_user, ssh_config}; targets are host names.
+ssh_key_sets: []
+
+ssh_key_targets: []
+
+# The same for connections whose target keeps its host key checking (see ssh_config.j2).
+ssh_key_sets_root: []
+ssh_key_targets_root: []
+
+# Explicit connections {local_user, remote_user, target} for pairs that are not a full product.
+ssh_key_pairs: []
+
+# Empty means no passphrase. Keep a real passphrase in your vault file, not here.
+ssh_keys_passphrase: ""

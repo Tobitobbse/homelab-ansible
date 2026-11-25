@@ -1,0 +1,13 @@
+# playbooks/aliases.yml: the shared shell aliases on every host in the inventory.
+---
+
+- name: Shared shell aliases everywhere
+  # Every machine, deliberately: an alias that exists on most hosts but not on one is worse than none, because it fails exactly when you rely on it.
+  hosts: all
+  gather_facts: false
+
+  tasks:
+    # The role writes the file, hooks it into the system bashrc and then asks a real interactive shell whether the aliases arrived.
+    - name: Deploy and verify them
+      ansible.builtin.include_role:
+        name: shell_aliases

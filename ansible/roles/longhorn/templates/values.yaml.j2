@@ -1,0 +1,63 @@
+# roles/longhorn: Longhorn through helm_release, its settings read back from the cluster after the install. See the role's README.md.
+
+# The chart turns these into the longhorn-default-setting ConfigMap. Defaults apply on the
+# first install only, which is why the role reads the live settings back afterwards.
+defaultSettings:
+  defaultDataPath: "{{ longhorn_data_path }}"
+
+  defaultReplicaCount: {{ longhorn_replica_count }}
+
+  storageOverProvisioningPercentage: {{ longhorn_storage_over_provisioning_percent }}
+
+  storageMinimalAvailablePercentage: {{ longhorn_storage_minimal_available_percent }}
+
+  storageReservedPercentageForDefaultDisk: {{ longhorn_disk_reserved_percent }}
+
+  replicaReplenishmentWaitInterval: {{ longhorn_replica_replenishment_wait_interval }}
+
+  deletingConfirmationFlag: {{ longhorn_deleting_confirmation_flag | lower }}
+
+  nodeDownPodDeletionPolicy: "{{ longhorn_node_down_pod_deletion_policy }}"
+
+  nodeDrainPolicy: "{{ longhorn_node_drain_policy }}"
+
+  replicaSoftAntiAffinity: {{ longhorn_replica_soft_anti_affinity | lower }}
+
+  replicaDiskSoftAntiAffinity: {{ longhorn_replica_disk_soft_anti_affinity | lower }}
+
+  replicaZoneSoftAntiAffinity: {{ longhorn_replica_zone_soft_anti_affinity | lower }}
+
+  replicaAutoBalance: "{{ longhorn_replica_auto_balance }}"
+
+  autoSalvage: {{ longhorn_auto_salvage | lower }}
+
+  autoDeletePodWhenVolumeDetachedUnexpectedly: {{ longhorn_auto_delete_pod_when_volume_detached_unexpectedly | lower }}
+
+  allowVolumeCreationWithDegradedAvailability: {{ longhorn_allow_volume_creation_with_degraded_availability | lower }}
+
+  concurrentReplicaRebuildPerNodeLimit: {{ longhorn_concurrent_replica_rebuild_per_node_limit }}
+
+  allowRecurringJobWhileVolumeDetached: {{ longhorn_allow_recurring_job_while_volume_detached | lower }}
+
+  removeSnapshotsDuringFilesystemTrim: {{ longhorn_remove_snapshots_during_filesystem_trim | lower }}
+
+  disableSchedulingOnCordonedNode: {{ longhorn_disable_scheduling_on_cordoned_node | lower }}
+
+  detachManuallyAttachedVolumesWhenCordoned: {{ longhorn_detach_manually_attached_volumes_when_cordoned | lower }}
+
+  nodeDiskHealthMonitoring: {{ longhorn_node_disk_health_monitoring | lower }}
+
+# reclaimPolicy Delete: a volume goes with its claim. Create a class with Retain for data
+# you cannot recreate.
+persistence:
+  defaultClass: {{ longhorn_default_class | lower }}
+  defaultClassReplicaCount: {{ longhorn_replica_count }}
+
+  reclaimPolicy: Delete
+
+# The UI stays unexposed; see the last task of the role.
+ingress:
+  enabled: false
+
+longhornUI:
+  replicas: 1

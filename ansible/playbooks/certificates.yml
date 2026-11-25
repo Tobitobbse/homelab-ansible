@@ -1,0 +1,71 @@
+# playbooks/certificates.yml: trust the cluster CA everywhere, and issue certificates for daemons
+# outside the cluster. Tags: ca-trust, haproxy, proxmox, or certificates for all.
+# Run the CA play before anything that makes an https name depend on it: apt, curl, git, helm and
+# the container runtime verify against the system store, and the CA is in none of them until this
+# has run. It is cheap and idempotent, so it can run every time.
+
+# Needs the cluster (the CA is issued by it). Already-running processes keep their old bundle.
+- name: Trust the cluster CA on every machine
+  hosts: control:load_balancers:rke2_cluster
+  become: true
+  tags: [certificates, ca-trust]
+
+  roles:
+    - role: ca_trust
+
+# One certificate for both load balancers: the virtual address, the API name and each node.
+# The role runs once and copies the same material to each host; HAProxy is reloaded only when
+# a file changed.
+- name: TLS for the HAProxy stats page
+  hosts: load_balancers
+  become: true
+  tags: [certificates, haproxy]
+
+  roles:
+    - role: vm_certificate
+      vars:
+        vm_certificate_name: "{{ k8s_api_host }}"
+        vm_certificate_extra_names: "{{ groups['load_balancers'] }}"
+        vm_certificate_ip_addresses: >-
+          {{ [k8s_vip] + (groups['load_balancers']
+             | map('extract', hostvars, 'node_ip') | list) }}
+        vm_certificate_files:
+          - dest: /etc/haproxy/certs/stats.pem
+            content: combined
+            owner: root
+            group: haproxy
+            mode: "0640"
+        vm_certificate_reload_command: "systemctl reload haproxy"
+
+# The hypervisors are not configured by this repository, so the role only writes the files into
+# the invoking user's home (no privileges) and the play prints how to upload them.
+# One certificate carries the name and address of every host in hypervisors; with the group empty,
+# the play does nothing.
+- name: A certificate for Proxmox, which Ansible does not manage
+  hosts: control
+  become: false
+  tags: [certificates, proxmox]
+
+  roles:
+    - role: vm_certificate
+      when: groups['hypervisors'] | length > 0
+      vars:
+        vm_certificate_name: "{{ groups['hypervisors'] | first }}"
+        vm_certificate_extra_names: "{{ groups['hypervisors'][1:] }}"
+        vm_certificate_ip_addresses: "{{ groups['hypervisors'] | map('extract', hostvars, 'node_ip') | list }}"
+        vm_certificate_files:
+          - { dest: "~/hypervisor.crt", content: cert, mode: "0644" }
+          - { dest: "~/hypervisor.key", content: key, mode: "0600" }
+
+  post_tasks:
+    - name: Say how to install it
+      ansible.builtin.debug:
+        msg:
+          - "Certificate and key written to ~/hypervisor.crt and ~/hypervisor.key"
+          - "In the Proxmox web interface, for EACH host:"
+          - "  Datacenter -> <node> -> System -> Certificates"
+          - "  -> Upload Custom Certificate -> paste the two files -> Upload"
+          - "pveproxy restarts itself; the browser session survives."
+          - "Every host in hypervisors is on this one certificate, so the same pair goes on each."
+      when: groups['hypervisors'] | length > 0
+      tags: [certificates, proxmox]

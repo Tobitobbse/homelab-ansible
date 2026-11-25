@@ -1,0 +1,207 @@
+# roles/log_volume phase 2, activate. Sets the limits for journald and logrotate; with log_volume_reboot
+# it also mirrors once more and writes the fstab line, and arms the playbook's reboot.
+---
+
+- name: Judge how {{ log_volume_path }} is mounted (stops on a foreign or unreadable state)
+  ansible.builtin.include_tasks: mount_state.yml
+
+- name: Say that nothing is left to activate
+  ansible.builtin.debug:
+    msg: "{{ inventory_hostname }}: {{ log_volume_path }} is already mounted from {{ log_volume_mapper_path }} - nothing to activate."
+  when: _lv_mount_state == 'adopted'
+
+- name: Activate the volume
+  when: _lv_mount_state == 'none'
+  block:
+    # Prepare must have run on this host.
+    - name: Look for the note prepare leaves
+      ansible.builtin.stat:
+        path: "{{ log_volume_state_dir }}/prepared"
+      register: _lv_prepared
+
+    - name: Read the volume's size and filesystem
+      ansible.builtin.command:
+        argv: [lvs, --noheadings, --nosuffix, --units, b, --options, lv_size, "{{ log_volume_lv_path }}"]
+      register: _lv_size
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Read the filesystem on the volume
+      ansible.builtin.command:
+        argv: [blkid, -p, -o, export, "{{ log_volume_lv_path }}"]
+      register: _lv_fs
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # journald's limits must not be set below what it already holds, or it would delete archived files at
+    # its next start.
+    - name: Look for an existing journal
+      ansible.builtin.stat:
+        path: "{{ log_volume_path }}/journal"
+      register: _lv_journal_dir
+
+    - name: Measure the journal (apparent bytes)
+      ansible.builtin.command:
+        argv: [du, --summarize, --one-file-system, --bytes, "{{ log_volume_path }}/journal"]
+      register: _lv_journal
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: _lv_journal_dir.stat.exists | default(false)
+
+    - name: Read /etc/fstab
+      ansible.builtin.slurp:
+        src: "{{ log_volume_fstab }}"
+      register: _lv_fstab
+
+    # Facts are derived once; the assert below uses them, so a failure message can show every input.
+    - name: Work out the limits
+      ansible.builtin.set_fact:
+        _lv_lv_bytes: "{{ (_lv_size.stdout | default('') | trim) if (_lv_size.rc | default(-1) == 0 and (_lv_size.stdout | default('') | trim) is match('^[0-9]+$')) else '0' }}"
+        _lv_journal_bytes: >-
+          {{ ((_lv_journal.stdout | default('') | trim).split() | first | default('0'))
+             if (_lv_journal is defined and _lv_journal.rc | default(-1) in [0, 1] and (_lv_journal.stdout | default('') | trim) != '')
+             else '0' }}
+        _lv_fstab_lines: "{{ (_lv_fstab.content | default('') | b64decode).splitlines() | reject('match', '^\\s*(#|$)') | list }}"
+
+    # The limits are percentages of the real volume size, read from lvs.
+    - name: Compute the journald limits from the volume
+      ansible.builtin.set_fact:
+        _lv_max_use: "{{ ((_lv_lv_bytes | int) * (log_volume_journal_max_use_percent | int) / 100) | int }}"
+        _lv_keep_free: "{{ ((_lv_lv_bytes | int) * (log_volume_journal_keep_free_percent | int) / 100) | int }}"
+        _lv_fstab_var_log: "{{ _lv_fstab_lines | select('match', '^\\S+\\s+' ~ (log_volume_path | regex_escape) ~ '\\s') | list }}"
+        _lv_fstab_ours: >-
+          {{ log_volume_mapper_path }} {{ log_volume_path }} ext4 {{ log_volume_mount_opts }} 0 {{ log_volume_fstab_passno }}
+
+    # One gate for every precondition: prepare ran, the volume is the one prepare built, the two journald
+    # percentages leave room, the current journal fits under SystemMaxUse, and fstab holds either nothing
+    # for the log path or exactly the line this role writes. Nothing is written before it passes.
+    - name: Refuse when prepare has not run, the volume is not what it made, or the limits would hurt
+      ansible.builtin.assert:
+        that:
+          - _lv_prepared.stat.exists
+          - _lv_size.rc == 0
+          - _lv_lv_bytes | int > 0
+          - _lv_fs.rc == 0
+          - "'TYPE=ext4' in _lv_fs.stdout_lines"
+          - "('LABEL=' ~ log_volume_label) in _lv_fs.stdout_lines"
+          - (log_volume_journal_max_use_percent | int) + (log_volume_journal_keep_free_percent | int) < 100
+          - (_lv_journal_bytes | int) <= (_lv_max_use | int)
+          - _lv_fstab_var_log | length == 0 or (_lv_fstab_var_log | length == 1 and (_lv_fstab_var_log[0] | split | join(' ')) == (_lv_fstab_ours | trim | split | join(' ')))
+        quiet: true
+        fail_msg: >-
+          {{ inventory_hostname }}: not activating. prepared note: {{ _lv_prepared.stat.exists }} (run
+          `--tags prepare` first if false); volume read: lvs rc {{ _lv_size.rc }}, {{ _lv_lv_bytes }} bytes;
+          filesystem: blkid rc {{ _lv_fs.rc }} {{ _lv_fs.stdout_lines | default([]) | join(' ') | truncate(120) }};
+          journal holds {{ _lv_journal_bytes }} bytes against a SystemMaxUse of {{ _lv_max_use }} (journald would delete
+          the oldest archived files at its next start: shrink it first with `journalctl --vacuum-size=<bytes>`, or give
+          the VM a larger log disk); fstab lines for {{ log_volume_path }}: {{ _lv_fstab_var_log }}.
+          Nothing was written.
+      when: not ansible_check_mode
+
+    - name: Measure what {{ log_volume_path }} holds (apparent bytes, this filesystem only)
+      ansible.builtin.command:
+        argv: [du, --summarize, --one-file-system, --bytes, "{{ log_volume_path }}"]
+      register: _lv_du
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # Checked again here: the logs may have grown since prepare.
+    - name: Refuse when the logs, twice over, would not fit (tasks/capacity.yml)
+      ansible.builtin.include_tasks: capacity.yml
+      vars:
+        _lv_cap_du: "{{ _lv_du }}"
+        _lv_cap_lv_bytes: "{{ _lv_lv_bytes }}"
+        _lv_cap_caller: activate
+
+    # The dry run states the limits it would write and whether it would touch fstab.
+    - name: Report what a real run would do (check mode)
+      ansible.builtin.debug:
+        msg: >-
+          Check mode - log volume on {{ inventory_hostname }}: prepared note
+          {{ 'present' if _lv_prepared.stat.exists else 'ABSENT (a real run would stop)' }}; a real run would write
+          journald SystemMaxUse={{ _lv_max_use }} SystemKeepFree={{ _lv_keep_free }} (journal now {{ _lv_journal_bytes }}
+          bytes), logrotate maxsize {{ log_volume_logrotate_maxsize }}
+          {{ 'and then mirror /var/log, write the fstab line and leave the reboot to the playbook' if (log_volume_reboot | bool)
+             else 'and NOT touch /etc/fstab (log_volume_reboot is false)' }}.
+      when: ansible_check_mode
+
+    - name: Make the journald drop-in directory
+      ansible.builtin.file:
+        path: "{{ log_volume_journald_dropin | dirname }}"
+        state: directory
+        owner: "{{ log_volume_owner }}"
+        group: "{{ log_volume_group }}"
+        mode: "0755"
+
+    - name: Look for the drop-in directory
+      ansible.builtin.stat:
+        path: "{{ log_volume_journald_dropin | dirname }}"
+      register: _lv_dropin_dir
+
+    # A drop-in file, not an edit of journald.conf: the package's file stays untouched.
+    - name: Limit the journal to a share of the volume
+      ansible.builtin.copy:
+        dest: "{{ log_volume_journald_dropin }}"
+        owner: "{{ log_volume_owner }}"
+        group: "{{ log_volume_group }}"
+        mode: "0644"
+        content: |
+          [Journal]
+          SystemMaxUse={{ _lv_max_use }}
+          SystemKeepFree={{ _lv_keep_free }}
+      when:
+        - (_lv_lv_bytes | int) > 0
+        - not ansible_check_mode or _lv_dropin_dir.stat.exists | default(false)
+
+    # A global maxsize before the include line, so per-package rules still apply.
+    - name: Make logrotate rotate any log over a size, whatever its interval
+      ansible.builtin.lineinfile:
+        path: "{{ log_volume_logrotate_conf }}"
+        regexp: '^maxsize\s'
+        line: "maxsize {{ log_volume_logrotate_maxsize }}"
+        insertbefore: '^include\s'
+        firstmatch: true
+        state: present
+
+    # The fstab line is written last and only on request. A running systemd does not read it; the next
+    # boot does, which is why the playbook reboots.
+    - name: Arm the switch
+      when:
+        - log_volume_reboot | bool
+        - not ansible_check_mode
+      block:
+        # One last mirror right before the reboot, to carry the logs written since prepare.
+        - name: Mirror /var/log once more (tasks/copy.yml)
+          ansible.builtin.include_tasks: copy.yml
+
+        - name: Put the volume into /etc/fstab (read by the next boot, not by a running systemd)
+          ansible.builtin.lineinfile:
+            path: "{{ log_volume_fstab }}"
+            regexp: '^\S+\s+{{ log_volume_path | regex_escape }}\s'
+            line: "{{ _lv_fstab_ours | trim }}"
+            state: present
+
+        - name: Read /etc/fstab back
+          ansible.builtin.slurp:
+            src: "{{ log_volume_fstab }}"
+          register: _lv_fstab_after
+
+        # The playbook reboots only if this passes: a missing or doubled line would boot without the volume.
+        - name: Assert the line is there exactly once, as written
+          ansible.builtin.assert:
+            that:
+              - _lv_fstab_after.content | b64decode | split('\n') | select('match', '^\S+\s+' ~ (log_volume_path | regex_escape) ~ '\s') | list | length == 1
+              - (_lv_fstab_after.content | b64decode | split('\n') | select('match', '^\S+\s+' ~ (log_volume_path | regex_escape) ~ '\s') | first | split | join(' ')) == (_lv_fstab_ours | trim | split | join(' '))
+            quiet: true
+            fail_msg: >-
+              {{ inventory_hostname }}: {{ log_volume_fstab }} does not read back with exactly one line for
+              {{ log_volume_path }}, equal to '{{ _lv_fstab_ours | trim }}'. The playbook does not reboot.
+
+        # A fact on the host, read by the playbook's reboot task and reset afterwards.
+        - name: Tell the playbook it may reboot now
+          ansible.builtin.set_fact:
+            log_volume_reboot_ready: true

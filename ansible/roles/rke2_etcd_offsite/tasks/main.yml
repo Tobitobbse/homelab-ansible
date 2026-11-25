@@ -1,0 +1,93 @@
+# roles/rke2_etcd_offsite: a copy of the RKE2 etcd snapshots off the cluster. See the role's README.md.
+---
+
+# Read-only, so it also runs in check mode.
+- name: Check that this host runs an RKE2 server with local etcd snapshots
+  ansible.builtin.stat:
+    path: /var/lib/rancher/rke2/server/db/snapshots
+  register: _offsite_snapdir
+  check_mode: false
+
+# Control-plane nodes only: workers have neither etcd snapshots nor the cluster CA keys.
+- name: Refuse to install the copy on a host without an RKE2 server
+  ansible.builtin.assert:
+    that: _offsite_snapdir.stat.exists
+    fail_msg: >-
+      {{ inventory_hostname }} has no /var/lib/rancher/rke2/server/db/snapshots. This role belongs on the RKE2
+      SERVER nodes in group rke2_servers only; a worker has neither etcd nor CA keys to copy.
+    success_msg: "etcd snapshot directory exists"
+
+# The age alert needs the metric. A copy that can stop without a series saying so is a silent failure.
+- name: Refuse to install without a place for the metric
+  ansible.builtin.assert:
+    that: node_exporter_textfile_dir is defined and node_exporter_textfile_dir | length > 0
+    fail_msg: >-
+      node_exporter_textfile_dir is not defined (inventory/<yours>/group_vars/all/vars.yml). Without it the age alert
+      has no series and the copy could stop without a word.
+
+- name: Install the NFS client
+  ansible.builtin.apt:
+    name: nfs-common
+    state: present
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+
+# Mount unit names are derived from the path; asking systemd avoids hand-escaping.
+- name: Ask systemd for the unit name of the mount point
+  ansible.builtin.command:
+    argv: [systemd-escape, --path, --suffix=mount, "{{ rke2_etcd_offsite_mount }}"]
+  register: _offsite_mount_unit
+  changed_when: false
+  check_mode: false
+
+- name: Keep the mount unit name that systemd derived
+  ansible.builtin.set_fact:
+    rke2_etcd_offsite_mount_unit: "{{ _offsite_mount_unit.stdout | trim }}"
+
+# Mode 0700: the bundle contains the cluster's CA keys.
+- name: Install the copy script
+  ansible.builtin.copy:
+    src: rke2-etcd-offsite.py
+    dest: /usr/local/sbin/rke2-etcd-offsite
+    owner: root
+    group: root
+    mode: "0700"
+
+# Mounted only for the duration of a run; the service requires it, so a missing share fails the run instead of writing to the local disk.
+- name: Install the mount unit (not enabled, the service pulls it in)
+  ansible.builtin.template:
+    src: backup.mount.j2
+    dest: "/etc/systemd/system/{{ rke2_etcd_offsite_mount_unit }}"
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd for the etcd offsite copy
+
+- name: Install the service
+  ansible.builtin.template:
+    src: rke2-etcd-offsite.service.j2
+    dest: /etc/systemd/system/rke2-etcd-offsite.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd for the etcd offsite copy
+
+- name: Install the timer
+  ansible.builtin.template:
+    src: rke2-etcd-offsite.timer.j2
+    dest: /etc/systemd/system/rke2-etcd-offsite.timer
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd for the etcd offsite copy
+
+# Flush handlers so systemd knows the new units before the timer starts.
+- name: Apply unit changes before enabling the timer
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start the timer
+  ansible.builtin.systemd_service:
+    name: rke2-etcd-offsite.timer
+    enabled: true
+    state: started
+  when: not ansible_check_mode

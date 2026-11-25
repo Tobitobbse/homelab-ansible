@@ -1,0 +1,332 @@
+# roles/log_volume phase 1, prepare. Finds the disk by serial, proves it empty, builds LVM and ext4,
+# copies /var/log onto it. Changes only the new disk; the running system keeps using the old /var/log.
+---
+
+# Asking dpkg first means nothing is downloaded when both tools are already there.
+- name: Ask dpkg whether lvm2 and rsync are installed
+  ansible.builtin.command:
+    argv: [dpkg-query, --show, "--showformat=${db:Status-Status} ${Package}\\n", lvm2, rsync]
+  register: _lv_dpkg
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Install what is missing (nothing is downloaded when both are there)
+  ansible.builtin.apt:
+    name: "{{ _lv_missing }}"
+    state: present
+  vars:
+    _lv_installed: "{{ _lv_dpkg.stdout_lines | default([]) | select('match', '^installed ') | map('regex_replace', '^installed ', '') | list }}"
+    _lv_missing: "{{ ['lvm2', 'rsync'] | reject('in', _lv_installed) | list }}"
+  when:
+    - not ansible_check_mode
+    - _lv_missing | length > 0
+
+# by-id path of the disk, followed through its link.
+- name: Look for the log disk by its serial
+  ansible.builtin.stat:
+    path: "{{ log_volume_device }}"
+    follow: true
+  register: _lv_dev
+
+# The most common cause is a disk that was added to the VM definition but not yet seen by the guest.
+- name: Stop when the disk is not there - and say what that means
+  ansible.builtin.fail:
+    msg: >-
+      {{ inventory_hostname }}: {{ log_volume_device }} does not exist. The VM has no disk
+      with the serial {{ log_volume_serial }}. Either the hypervisor has not attached it yet,
+      or it did not hot-plug it into the running guest (restart the guest), or the serial is not
+      what this role asks for. Nothing was written. Look: ls -l /dev/disk/by-id | grep -i
+      QEMU; lsblk -o NAME,SIZE,SERIAL.
+  when: not (_lv_dev.stat.exists | default(false))
+
+# adopted: nothing to prepare, the volume is already in use.
+- name: Judge how {{ log_volume_path }} is mounted (stops on a foreign or unreadable state)
+  ansible.builtin.include_tasks: mount_state.yml
+
+- name: Say that the volume is already in use and nothing is left to prepare
+  ansible.builtin.debug:
+    msg: "{{ inventory_hostname }}: {{ log_volume_path }} is already mounted from {{ log_volume_mapper_path }} - nothing to prepare."
+  when: _lv_mount_state == 'adopted'
+
+# Only when nothing is mounted on the log path yet.
+- name: Prepare the volume
+  when: _lv_mount_state == 'none'
+  block:
+    # The test for "empty" lives in one place, roles/common data_disk.yml, so there is one definition
+    # of a disk this code may write to. It reports a verdict; formatting is switched off here.
+    - name: Prove the log disk empty, or find a signature on it (roles/common, the one check)
+      ansible.builtin.include_role:
+        name: common
+        tasks_from: data_disk.yml
+      vars:
+        common_data_disk_device: "{{ log_volume_device }}"
+        common_data_disk_serial: "{{ log_volume_serial }}"
+        common_data_disk_format: false
+
+    # Only when the disk already has a signature: is it an LVM physical volume of this role's group?
+    - name: Read which physical volume the disk is
+      ansible.builtin.command:
+        argv: [pvs, --noheadings, --options, vg_name, "{{ log_volume_device }}"]
+      register: _lv_pvs
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: _data_disk_verdict | default('') == 'signature'
+
+    - name: Read the logical volumes of the volume group
+      ansible.builtin.command:
+        argv: [lvs, --noheadings, --nosuffix, --units, b, --separator, "|", --options, "lv_name,lv_size", "{{ log_volume_vg }}"]
+      register: _lv_lvs
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when:
+        - _data_disk_verdict | default('') == 'signature'
+        - _lv_pvs.rc | default(-1) == 0
+        - (_lv_pvs.stdout | default('') | trim) == log_volume_vg
+
+    # Two independent readings of what the group holds (lvs and vgs counts); they must agree.
+    - name: Read the volume group's own count of logical volumes (the second source)
+      ansible.builtin.command:
+        argv: [vgs, --noheadings, --options, "lv_count,pv_count", "{{ log_volume_vg }}"]
+      register: _lv_vgs
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when:
+        - _data_disk_verdict | default('') == 'signature'
+        - _lv_pvs.rc | default(-1) == 0
+        - (_lv_pvs.stdout | default('') | trim) == log_volume_vg
+
+    - name: Read the signature on the logical volume
+      ansible.builtin.command:
+        argv: [blkid, -p, -o, export, "{{ log_volume_lv_path }}"]
+      register: _lv_lvblk
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when:
+        - _lv_lvs is defined
+        - _lv_lvs.rc | default(-1) == 0
+        - (_lv_lvs.stdout | default('') | trim) != ''
+
+    # fresh: proven empty, build everything. vg-only: this role's group exists and has no volume yet.
+    # ready: group, volume and ext4 filesystem with the right label exist. lv-without-filesystem and
+    # everything else: refuse. A rule that does not match a known state is a refusal, not a guess; the
+    # role never clears a disk.
+    - name: Decide what state the disk is in
+      ansible.builtin.set_fact:
+        _lv_state: >-
+          {%- set v = _data_disk_verdict | default('') -%}
+          {%- set pv = _lv_pvs | default({}) -%}
+          {%- set lv = _lv_lvs | default({}) -%}
+          {%- set vg = _lv_vgs | default({}) -%}
+          {%- set bl = _lv_lvblk | default({}) -%}
+          {%- set lvlines = (lv.stdout | default('') | trim).splitlines() | map('trim') | reject('equalto', '') | list -%}
+          {%- set counts = (vg.stdout | default('') | trim).split() -%}
+          {%- if v == 'empty' -%}fresh
+          {%- elif v != 'signature' -%}refuse
+          {%- elif pv.rc | default(-1) != 0 or (pv.stdout | default('') | trim) != log_volume_vg -%}refuse
+          {%- elif lv.rc | default(-1) != 0 or vg.rc | default(-1) != 0 or counts | length != 2 -%}refuse
+          {%- elif lvlines | length == 0 and counts[0] == '0' and counts[1] == '1' -%}vg-only
+          {%- elif lvlines | length == 1 and counts[0] == '1' and counts[1] == '1' and lvlines[0].split('|')[0] | trim == log_volume_lv
+                   and bl.rc | default(-1) == 0 and 'TYPE=ext4' in bl.stdout_lines | default([])
+                   and ('LABEL=' ~ log_volume_label) in bl.stdout_lines | default([]) -%}ready
+          {%- elif lvlines | length == 1 and counts[0] == '1' and counts[1] == '1' and lvlines[0].split('|')[0] | trim == log_volume_lv
+                   and bl.rc | default(-1) == 2 and bl.stdout | default('x') == '' and bl.stderr | default('x') == '' -%}lv-without-filesystem
+          {%- else -%}refuse
+          {%- endif -%}
+        _lv_state_reason: >-
+          {%- set v = _data_disk_verdict | default('') -%}
+          {%- set pv = _lv_pvs | default({}) -%}
+          {%- set lv = _lv_lvs | default({}) -%}
+          {%- set vg = _lv_vgs | default({}) -%}
+          {%- set bl = _lv_lvblk | default({}) -%}
+          {%- if v == 'empty' -%}{{ _data_disk_reason | default('') }}
+          {%- elif v != 'signature' -%}{{ _data_disk_reason | default('the disk is not proven empty') }}
+          {%- elif pv.rc | default(-1) != 0 -%}the disk carries a signature that is not an LVM physical volume ({{ _data_disk_reason | default('') }})
+          {%- elif (pv.stdout | default('') | trim) != log_volume_vg -%}the disk is a physical volume of the group "{{ pv.stdout | default('') | trim }}", not of {{ log_volume_vg }}
+          {%- elif lv.rc | default(-1) != 0 or vg.rc | default(-1) != 0 -%}lvs or vgs did not answer for {{ log_volume_vg }} (lvs rc {{ lv.rc | default('none') }}, vgs rc {{ vg.rc | default('none') }})
+          {%- elif bl.rc | default(-1) == 2 and bl.stdout | default('x') == '' and bl.stderr | default('x') == '' -%}the logical volume {{ log_volume_lv_path }} has no filesystem; a logical volume is not proven empty by this role - look at it (blkid -p {{ log_volume_lv_path }}; the first bytes), then either mkfs.ext4 -L {{ log_volume_label }} {{ log_volume_lv_path }} by hand or lvremove it and run again
+          {%- else -%}{{ log_volume_vg }} holds something this role did not make or does not recognise (volumes: {{ (lv.stdout | default('') | trim) | replace('\n', ', ') }}; vgs counts: {{ (vg.stdout | default('') | trim) }}; blkid on the volume: rc {{ bl.rc | default('none') }} {{ bl.stdout_lines | default([]) | join(' ') | truncate(120) }})
+          {%- endif -%}
+
+    # Nothing has been written when this fires. The message lists the commands to look at the disk.
+    - name: Refuse to build on a disk that is neither proven empty nor this role's own
+      ansible.builtin.assert:
+        that: _lv_state in ['fresh', 'vg-only', 'ready']
+        fail_msg: >-
+          {{ inventory_hostname }}: {{ log_volume_device }} is not in a state this role may build on, so
+          NOTHING was written to it. Cause: {{ (_lv_state_reason ~ '.') | replace('..', '.') }}
+          Look before deciding anything: lsblk -o NAME,TYPE,SIZE,FSTYPE,SERIAL {{ log_volume_device }};
+          sudo blkid -p {{ log_volume_device }}; sudo pvs; sudo lvs. This role never clears a disk.
+        success_msg: "{{ inventory_hostname }}: {{ log_volume_device }} - {{ _lv_state }}: {{ _lv_state_reason }}"
+      when: not ansible_check_mode
+
+    # A dry run prints what a real run would do, so the plan is readable before anything is written.
+    - name: Report the decision in check mode instead of refusing
+      ansible.builtin.debug:
+        msg: >-
+          Check mode - log disk {{ log_volume_device }}: a real run would
+          {{ {'fresh': 'BUILD the volume group, the logical volume and the filesystem (' ~ _lv_state_reason ~ ')',
+              'vg-only': 'create the logical volume and the filesystem in the existing, empty group (' ~ _lv_state_reason ~ ')',
+              'ready': 'create nothing: the volume exists (' ~ _lv_state_reason ~ ')',
+              'lv-without-filesystem': 'REFUSE (' ~ _lv_state_reason ~ ')',
+              'refuse': 'REFUSE and stop before any write (' ~ _lv_state_reason ~ ')'}[_lv_state] }}
+      when: ansible_check_mode
+
+    # The build steps run only for the states that need them, so a rerun on a finished volume is a no-op.
+    - name: Create the LVM physical volume
+      ansible.builtin.command:
+        argv: [pvcreate, "{{ log_volume_device }}"]
+      when:
+        - not ansible_check_mode
+        - _lv_state == 'fresh'
+
+    - name: Create the volume group
+      ansible.builtin.command:
+        argv: [vgcreate, "{{ log_volume_vg }}", "{{ log_volume_device }}"]
+      when:
+        - not ansible_check_mode
+        - _lv_state == 'fresh'
+
+    - name: Create the logical volume over the whole group
+      ansible.builtin.command:
+        argv: [lvcreate, --name, "{{ log_volume_lv }}", --extents, "100%FREE", "{{ log_volume_vg }}"]
+      when:
+        - not ansible_check_mode
+        - _lv_state in ['fresh', 'vg-only']
+
+    # The node appears asynchronously after lvcreate; mkfs would otherwise race it.
+    - name: Wait for udev to create the volume's device node
+      ansible.builtin.command:
+        argv: [udevadm, settle, --timeout=30]
+      changed_when: false
+      failed_when: false
+      when:
+        - not ansible_check_mode
+        - _lv_state in ['fresh', 'vg-only']
+
+    - name: Create the filesystem
+      ansible.builtin.command:
+        argv: [mkfs.ext4, -L, "{{ log_volume_label }}", -m, "{{ log_volume_fs_reserved_percent }}", "{{ log_volume_lv_path }}"]
+      when:
+        - not ansible_check_mode
+        - _lv_state in ['fresh', 'vg-only']
+
+    # Read-backs after the write: the next two tasks assert on what the disk now says.
+    - name: Read the volume back
+      ansible.builtin.command:
+        argv: [lvs, --noheadings, --nosuffix, --units, b, --separator, "|", --options, "lv_name,lv_size", "{{ log_volume_vg }}"]
+      register: _lv_after
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: not ansible_check_mode
+
+    - name: Read the filesystem back
+      ansible.builtin.command:
+        argv: [blkid, -p, -o, export, "{{ log_volume_lv_path }}"]
+      register: _lv_after_blkid
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: not ansible_check_mode
+
+    # Check the result: exactly one logical volume, ext4, with the expected label.
+    - name: Assert exactly one logical volume with an ext4 filesystem and the label
+      ansible.builtin.assert:
+        that:
+          - _lv_after.rc == 0
+          - _lv_after.stdout_lines | map('trim') | reject('equalto', '') | list | length == 1
+          - (_lv_after.stdout_lines | map('trim') | reject('equalto', '') | first).split('|')[0] | trim == log_volume_lv
+          - _lv_after_blkid.rc == 0
+          - "'TYPE=ext4' in _lv_after_blkid.stdout_lines"
+          - "('LABEL=' ~ log_volume_label) in _lv_after_blkid.stdout_lines"
+        quiet: true
+        fail_msg: >-
+          {{ inventory_hostname }}: after building, {{ log_volume_vg }} does not read back as one logical volume
+          {{ log_volume_lv }} with an ext4 filesystem labelled {{ log_volume_label }} (lvs rc {{ _lv_after.rc }}:
+          {{ _lv_after.stdout | default('') | trim }}; blkid rc {{ _lv_after_blkid.rc }}:
+          {{ _lv_after_blkid.stdout_lines | default([]) | join(' ') }}). The run stops here.
+      when: not ansible_check_mode
+
+    - name: Keep the size of the logical volume, in bytes
+      ansible.builtin.set_fact:
+        _lv_bytes: "{{ (_lv_after.stdout_lines | map('trim') | reject('equalto', '') | first).split('|')[1] | trim | int }}"
+      when: not ansible_check_mode
+
+    # Apparent bytes on this filesystem only (--one-file-system), so other mounts below /var/log are not counted.
+    - name: Measure what {{ log_volume_path }} holds (apparent bytes, this filesystem only)
+      ansible.builtin.command:
+        argv: [du, --summarize, --one-file-system, --bytes, "{{ log_volume_path }}"]
+      register: _lv_du
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Read the mount table, to find a mount below {{ log_volume_path }}
+      ansible.builtin.command:
+        argv: [findmnt, --raw, --noheadings, --output, TARGET]
+      register: _lv_mounts
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # A mount below the log path would be hidden by the switch. Stop and let a person decide.
+    - name: Refuse when something is mounted below {{ log_volume_path }}, or its size cannot be read
+      ansible.builtin.assert:
+        that:
+          - _lv_du.rc == 0 or _lv_du.rc == 1
+          - (_lv_du.stdout | default('') | trim).split() | length >= 1
+          - (_lv_du.stdout | default('') | trim).split() | first is match('^[0-9]+$')
+          - _lv_mounts.rc == 0
+          - _lv_mounts.stdout_lines | select('match', '^' ~ (log_volume_path | regex_escape) ~ '/') | list | length == 0
+        quiet: true
+        fail_msg: >-
+          {{ inventory_hostname }}: cannot copy {{ log_volume_path }} onto the volume. du rc {{ _lv_du.rc }}:
+          {{ _lv_du.stdout | default('') | trim }} {{ _lv_du.stderr | default('') | trim | truncate(120) }};
+          mounts below it: {{ _lv_mounts.stdout_lines | default([]) | select('match', '^' ~ (log_volume_path | regex_escape) ~ '/') | list }}.
+          Nothing was copied.
+
+    # Shared arithmetic with the activate phase.
+    - name: Refuse when the copy would not fit (tasks/capacity.yml)
+      ansible.builtin.include_tasks: capacity.yml
+      vars:
+        _lv_cap_du: "{{ _lv_du }}"
+        _lv_cap_lv_bytes: "{{ _lv_bytes }}"
+        _lv_cap_caller: prepare
+      when: not ansible_check_mode
+
+    - name: Copy the current {{ log_volume_path }} onto the volume (tasks/copy.yml)
+      ansible.builtin.include_tasks: copy.yml
+
+    - name: Read the time
+      ansible.builtin.command:
+        argv: [date, -u, "+%Y-%m-%dT%H:%M:%SZ"]
+      register: _lv_now
+      changed_when: false
+      check_mode: false
+
+    - name: Make the state directory
+      ansible.builtin.file:
+        path: "{{ log_volume_state_dir }}"
+        state: directory
+        owner: "{{ log_volume_owner }}"
+        group: "{{ log_volume_group }}"
+        mode: "0755"
+      when: not ansible_check_mode
+
+    # A small record on the root filesystem. Activate checks it, so the phases cannot be run out of order.
+    - name: Write down that the copy was made (activate refuses without it)
+      ansible.builtin.copy:
+        dest: "{{ log_volume_state_dir }}/prepared"
+        content: |
+          prepared {{ _lv_now.stdout | trim }}
+          volume {{ log_volume_lv_path }}
+          source_bytes {{ (_lv_du.stdout | trim).split() | first }}
+        owner: "{{ log_volume_owner }}"
+        group: "{{ log_volume_group }}"
+        mode: "0644"
+      when: not ansible_check_mode

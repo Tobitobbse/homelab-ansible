@@ -1,0 +1,77 @@
+# roles/artifact_proxy_gate: lets a host pull through a caching proxy only after an anonymous client proved the proxy serves every declared repository. See the role's README.md.
+---
+
+# An empty list would make the gate compare against nothing and pass. That is the one answer it must never give.
+- name: Check that the repository list this compares against exists
+  ansible.builtin.assert:
+    that:
+      - artifact_remotes is defined
+      - artifact_remotes | length > 0
+      - artifact_remotes | selectattr('key', 'defined') | list | length
+        == artifact_remotes | length
+    fail_msg: >-
+      artifact_proxy_enabled is true but artifact_remotes is empty or has an
+      entry without a key ({{ inventory_hostname }}). The gate would then check
+      nothing and pass, which is the one answer it must never give. The list
+      lives in inventory/<yours>/group_vars/all/vars.yml.
+    quiet: true
+
+- name: Check that the proxy flavor has a checker
+  ansible.builtin.assert:
+    that: artifact_proxy_flavor in artifact_proxy_gate_checkers
+    fail_msg: >-
+      artifact_proxy_flavor is "{{ artifact_proxy_flavor }}"; the gate has checkers for
+      {{ artifact_proxy_gate_checkers.keys() | join(', ') }}. Set one of them or add a checker.
+    quiet: true
+
+# Runs on the host that will pull, so the answer covers its own network path, DNS and certificates. Read-only, hence
+# `check_mode: false`; the verdict is decided below from the exit code.
+- name: Ask an anonymous client which declared repositories it can see
+  ansible.builtin.script:
+    cmd: >-
+      {{ artifact_proxy_gate_checkers[artifact_proxy_flavor] }}
+      --base={{ artifact_proxy_url }}
+      --declared={{ artifact_remotes | rejectattr('consumer', 'defined') | map(attribute='key') | join(',') }}
+      --timeout={{ artifact_proxy_gate_timeout }}
+      {{ '--probe' if artifact_proxy_gate_probe | bool else '' }}
+      {{ ('--netrc=' ~ artifact_proxy_gate_netrc) if artifact_proxy_gate_netrc | length > 0 else '' }}
+    executable: "{{ artifact_proxy_gate_python }}"
+  register: _artifact_gate
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+# Exit 1 means the proxy is reachable but incomplete; exit 2 means the check itself could not measure. Both stop the run
+# before anything is written, so a host is never pointed at a mirror that cannot serve it.
+- name: Refuse the artifact proxy switch on this host
+  ansible.builtin.fail:
+    msg: >-
+      Nothing was written on {{ inventory_hostname }}.
+      artifact_proxy_enabled is true, but {{ artifact_proxy_gate_consumer }}
+      here could not use the artifact proxy — and would have been pointed at it
+      anyway. Cause:
+      {{ (_artifact_gate.stdout | default('') | trim)
+         or (_artifact_gate.stderr | default('') | trim)
+         or (_artifact_gate.msg | default('the check produced no output')) }}
+      {{ '(exit 2: the check could not measure, which is not the same as "fine")'
+         if _artifact_gate.rc | default(1) == 2 else '' }}
+      The way back is one variable: artifact_proxy_enabled: false in
+      inventory/<yours>/group_vars/all/vars.yml, then the same run again.
+  when:
+    - artifact_proxy_gate_required | bool
+    - _artifact_gate.rc | default(1) != 0
+
+# With `artifact_proxy_gate_required: false` a failed check is reported but does not block.
+- name: Report what the gate found when it is allowed to pass
+  ansible.builtin.debug:
+    msg: >-
+      artifact_proxy_gate_required is false on {{ inventory_hostname }}:
+      {{ (_artifact_gate.stdout | default('') | trim) or 'no output' }}
+  when:
+    - not (artifact_proxy_gate_required | bool)
+    - _artifact_gate.rc | default(1) != 0
+
+- name: Report that the gate is open
+  ansible.builtin.debug:
+    msg: "{{ _artifact_gate.stdout_lines | default([]) }}"
+  when: _artifact_gate.rc | default(1) == 0

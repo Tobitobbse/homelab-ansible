@@ -1,0 +1,29 @@
+# roles/log_volume: let go of the bind mount made by hidden_open.yml.
+---
+# Only when this run made it, and failure is tolerated here: the next task decides.
+- name: Let go of the bind mount
+  ansible.builtin.command:
+    argv: [umount, "{{ log_volume_scratch_dir }}/root"]
+  register: _lv_bind_umount
+  failed_when: false
+  changed_when: _lv_bind_umount.rc == 0
+  when: _lv_bind_ours | default(false)
+
+- name: Ask whether the bind mount is gone
+  ansible.builtin.command:
+    argv: [findmnt, --noheadings, --output, SOURCE, --mountpoint, "{{ log_volume_scratch_dir }}/root"]
+  register: _lv_bind_after
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: _lv_bind_ours | default(false)
+
+# A mount that stays would hide the next phase's view of the disk; it is reported, not forced away.
+- name: A bind mount that is still there stops the run
+  ansible.builtin.fail:
+    msg: >-
+      {{ log_volume_scratch_dir }}/root is still mounted after umount (rc {{ _lv_bind_umount.rc | default('none') }}:
+      {{ _lv_bind_umount.stderr | default('') | trim }}). Nothing else was changed; it goes away at the next boot.
+  when:
+    - _lv_bind_ours | default(false)
+    - _lv_bind_after.rc | default(-1) == 0

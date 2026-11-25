@@ -1,0 +1,109 @@
+# roles/qdevice_witness: the quorum witness of a two-node Proxmox VE cluster.
+# A plain Debian machine running corosync-qnetd carries the third vote that lets the cluster
+# survive one node rebooting. It runs no PVE and no VMs.
+# What this role does NOT do is `pvecm qdevice setup`: that runs on a cluster node and logs in
+# here. This role only makes sure the login can succeed.
+---
+# The witness daemon itself.
+- name: Install corosync-qnetd
+  ansible.builtin.apt:
+    name: "{{ qdevice_witness_packages }}"
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Keep corosync-qnetd enabled and running
+  ansible.builtin.systemd:
+    name: corosync-qnetd
+    enabled: true
+    state: started
+
+# The nodes connect to port 5403, so the role checks that qnetd listens there instead of
+# trusting that the unit is active. A listening socket does not yet prove the witness works;
+# that proof is the vote count asserted after `pvecm qdevice setup`, which only rises once a
+# node has connected.
+- name: Read back that qnetd listens on 5403
+  ansible.builtin.command: ss -Htln sport = :5403
+  register: _qnetd_listen
+  changed_when: false
+  check_mode: false
+
+- name: Fail if qnetd is not listening
+  ansible.builtin.assert:
+    that: _qnetd_listen.stdout | trim | length > 0
+    fail_msg: >-
+      corosync-qnetd runs but nothing listens on TCP 5403 on
+      {{ inventory_hostname }}. The PVE nodes cannot reach their witness, and a
+      two-node cluster will lose quorum on the next reboot of either node.
+    success_msg: "qnetd listens on 5403."
+  when: not ansible_check_mode
+
+# The nodes' root keys. `pvecm qdevice setup` connects as root from the node it is run on, and
+# may be run again from whichever node is asked, so every current node needs access.
+#
+# The keys are authorized individually, never exclusively. root's authorized_keys on this host
+# also holds the key this very playbook connects with, and an exclusive write would lock Ansible
+# out of the host it is configuring.
+- name: Read the PVE cluster's shared authorized_keys
+  ansible.builtin.slurp:
+    src: "{{ qdevice_witness_cluster_authorized_keys }}"
+  delegate_to: "{{ qdevice_witness_cluster_nodes | first }}"
+  register: _pve_cluster_keys
+
+# Only lines whose comment is exactly root@<a current node>; anything else in that file (an admin
+# key) is none of the witness's business.
+# .splitlines(), not split('\n'): inside a folded block scalar Ansible does not decode string
+# escapes in a template, so '\n' would be a backslash and an n, the file would stay one line and
+# no key would ever match.
+- name: Pick out the current nodes' root keys
+  ansible.builtin.set_fact:
+    _pve_root_keys: >-
+      {{ (_pve_cluster_keys.content | b64decode).splitlines()
+         | select('match', '^(ssh-|ecdsa-)\S+ \S+ root@(' ~
+             (qdevice_witness_cluster_nodes | map('regex_replace', '\..*$', '') | join('|')) ~ ')$')
+         | list }}
+
+# Better to stop here than to have `pvecm qdevice setup` refused from the missing node later.
+- name: Fail if a current node has no root key in the cluster file
+  ansible.builtin.assert:
+    that: >-
+      qdevice_witness_cluster_nodes | map('regex_replace', '\..*$', '') | map('regex_replace', '^', 'root@')
+      | reject('in', _pve_root_keys | map('split', ' ') | map('last') | list) | list | length == 0
+    fail_msg: >-
+      {{ qdevice_witness_cluster_authorized_keys }} on {{ qdevice_witness_cluster_nodes | first }}
+      holds root keys for {{ _pve_root_keys | map('split', ' ') | map('last') | join(', ') or 'nobody' }},
+      but the nodes are {{ qdevice_witness_cluster_nodes | join(', ') }}. `pvecm qdevice setup`
+      would be refused from the missing one.
+    success_msg: "Root keys found for {{ _pve_root_keys | map('split', ' ') | map('last') | join(', ') }}."
+
+- name: Authorize every current node's root key
+  ansible.posix.authorized_key:
+    user: root
+    key: "{{ item }}"
+    state: present
+    exclusive: false
+  loop: "{{ _pve_root_keys }}"
+  loop_control:
+    label: "{{ item.split(' ') | last }}"
+
+# REPORTED, NOT REMOVED. A node that left the cluster keeps its key here, and the private half
+# may still exist on its disk. A wrong deletion from root's authorized_keys can lock the
+# playbook itself out of the witness, so removal is a decision per key,
+# taken by a person who has read which one it is.
+- name: Read root's authorized_keys on the witness
+  ansible.builtin.slurp:
+    src: /root/.ssh/authorized_keys
+  register: _witness_keys
+
+- name: Report root keys of nodes that are no longer in the cluster
+  ansible.builtin.debug:
+    msg: >-
+      {{ _stale | length }} root key(s) of former cluster nodes still authorized
+      on {{ inventory_hostname }}: {{ _stale | map('split', ' ') | map('last') | join(', ') or 'none' }}.
+      {{ 'Remove by hand after confirming the node is gone for good.' if _stale | length > 0 else '' }}
+  vars:
+    _stale: >-
+      {{ (_witness_keys.content | b64decode).splitlines()
+         | select('match', '^(ssh-|ecdsa-)\S+ \S+ root@[A-Za-z0-9-]+$')
+         | reject('match', '.* root@' ~ inventory_hostname_short ~ '$')
+         | reject('in', _pve_root_keys) | list }}
