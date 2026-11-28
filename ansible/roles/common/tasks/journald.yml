@@ -1,0 +1,36 @@
+# roles/common: base setup of an Ubuntu VM: disk growth, a data disk found by its stable id, sshd hardening with guards. See the role's README.md.
+---
+- name: Refuse a journal size journald would read as "no limit" or not at all
+  ansible.builtin.assert:
+    that:
+      - common_journald_system_max_use is match('^[1-9][0-9]*[KMGT]$')
+      - common_journald_system_keep_free is match('^[1-9][0-9]*[KMGT]$')
+      - common_journald_max_file_size is match('^[1-9][0-9]*[KMGT]$')
+    quiet: true
+    fail_msg: >-
+      common_journald_* must be a size like 500M or 64M (digits, no zero, one of K M G T). An empty value would make journald
+      fall back to its own default, which is the thing this file exists to replace.
+  when: common_journald_limit | bool
+
+- name: Create the journald drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/journald.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: common_journald_limit | bool
+
+- name: Cap the journal by size and keep free space
+  ansible.builtin.copy:
+    dest: /etc/systemd/journald.conf.d/20-limits.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Journal]
+      SystemMaxUse={{ common_journald_system_max_use }}
+      SystemKeepFree={{ common_journald_system_keep_free }}
+      SystemMaxFileSize={{ common_journald_max_file_size }}
+  notify: Restart systemd-journald
+  when: common_journald_limit | bool

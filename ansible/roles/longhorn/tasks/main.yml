@@ -81,6 +81,13 @@
     kubectl_apply_label: RecurringJob filesystem-trim
     kubectl_apply_manifest: "{{ lookup('ansible.builtin.template', 'recurring-job-filesystem-trim.yaml.j2') }}"
 
+- name: Apply the weekly snapshot-cleanup RecurringJob
+  ansible.builtin.include_role:
+    name: kubectl_apply
+  vars:
+    kubectl_apply_label: RecurringJob snapshot-cleanup
+    kubectl_apply_manifest: "{{ lookup('ansible.builtin.template', 'recurring-job-snapshot-cleanup.yaml.j2') }}"
+
 # The chart value only applies to disks Longhorn creates; existing disks keep their old
 # reservation. The script patches them and prints CHANGED or UNCHANGED, which drives
 # changed_when.

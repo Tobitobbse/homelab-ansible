@@ -172,6 +172,36 @@
       delay: 10
       changed_when: false
 
+    - name: Wait until every etcd member is Ready before the next control plane goes down
+      ansible.builtin.command:
+        argv:
+          - "{{ kubectl_bin | expanduser }}"
+          - --namespace
+          - kube-system
+          - get
+          - pods
+          - --selector
+          - component=etcd
+          - -o
+          - json
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path | expanduser }}"
+      delegate_to: "{{ groups['control'][0] }}"
+      become: false
+      register: _etcd
+      check_mode: false
+      until: >-
+        _etcd.rc == 0 and
+        ((_etcd.stdout | default('{"items":[]}', true) | from_json)['items'] | length == (groups['rke2_servers'] | length)) and
+        ((_etcd.stdout | default('{"items":[]}', true) | from_json)['items']
+         | selectattr('status.conditions', 'defined') | map(attribute='status.conditions')
+         | map('selectattr', 'type', 'equalto', 'Ready') | map('selectattr', 'status', 'equalto', 'True')
+         | map('list') | select | list | length == (groups['rke2_servers'] | length))
+      retries: 60
+      delay: 10
+      changed_when: false
+      when: inventory_hostname in groups['rke2_servers']
+
     # robustness is Longhorn's own word: healthy, degraded, faulted, and "unknown" for a volume that
     # is not attached. Only attached volumes can be rebuilding, so only degraded and faulted block.
     # ['items'] and not .items: on a dict, Jinja resolves .items to the dictionary's own method, and
@@ -199,8 +229,8 @@
          | map(attribute='status.robustness', default='unknown')
          | select('in', ['degraded', 'faulted'])
          | list | length == 0)
-      retries: 60
-      delay: 10
+      retries: 72
+      delay: 25
       changed_when: false
 
     - name: Report the volume state this node came back to

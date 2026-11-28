@@ -211,6 +211,12 @@
     - node_exporter_failed_units_enabled | bool
     - "'textfile' in node_exporter_collectors_enable"
 
+- name: End of the certificates on this machine
+  ansible.builtin.include_tasks: certs.yml
+  when:
+    - node_exporter_certs_files | length > 0
+    - "'textfile' in node_exporter_collectors_enable"
+
 - name: Installed packages for a vulnerability check
   ansible.builtin.include_tasks: dpkg.yml
   when:

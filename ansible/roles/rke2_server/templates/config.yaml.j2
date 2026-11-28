@@ -33,6 +33,15 @@ etcd-arg:
   - "listen-metrics-urls=http://0.0.0.0:2381"
 {% endif %}
 
+{% if rke2_server_audit_enabled | bool %}
+kube-apiserver-arg:
+  - "audit-policy-file={{ rke2_audit_policy_path }}"
+  - "audit-log-path={{ rke2_audit_log_path }}"
+  - "audit-log-maxage=30"
+  - "audit-log-maxbackup=5"
+  - "audit-log-maxsize=100"
+
+{% endif %}
 # Keep ordinary workloads off the control plane.
 {% if rke2_taint_servers %}
 node-taint:

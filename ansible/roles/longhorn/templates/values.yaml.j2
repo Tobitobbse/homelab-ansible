@@ -41,6 +41,8 @@ defaultSettings:
 
   removeSnapshotsDuringFilesystemTrim: {{ longhorn_remove_snapshots_during_filesystem_trim | lower }}
 
+  orphanResourceAutoDeletion: "{{ longhorn_orphan_resource_auto_deletion }}"
+
   disableSchedulingOnCordonedNode: {{ longhorn_disable_scheduling_on_cordoned_node | lower }}
 
   detachManuallyAttachedVolumesWhenCordoned: {{ longhorn_detach_manually_attached_volumes_when_cordoned | lower }}

@@ -42,6 +42,9 @@ longhorn_remove_snapshots_during_filesystem_trim: false
 # Weekly filesystem trim (RecurringJob), at a quiet hour of the cluster's time zone.
 longhorn_trim_cron: "0 3 * * 0"
 
+longhorn_orphan_resource_auto_deletion: "replica-data"
+longhorn_snapshot_cleanup_cron: "0 4 * * 0"
+
 # A cordoned node gets no new replicas.
 longhorn_disable_scheduling_on_cordoned_node: true
 
@@ -76,6 +79,7 @@ longhorn_pinned_settings:
   concurrent-replica-rebuild-per-node-limit: "{{ longhorn_concurrent_replica_rebuild_per_node_limit }}"
   allow-recurring-job-while-volume-detached: "{{ longhorn_allow_recurring_job_while_volume_detached | lower }}"
   remove-snapshots-during-filesystem-trim: "{{ longhorn_remove_snapshots_during_filesystem_trim | lower }}"
+  orphan-resource-auto-deletion: "{{ longhorn_orphan_resource_auto_deletion }}"
   disable-scheduling-on-cordoned-node: "{{ longhorn_disable_scheduling_on_cordoned_node | lower }}"
   detach-manually-attached-volumes-when-cordoned: "{{ longhorn_detach_manually_attached_volumes_when_cordoned | lower }}"
   node-disk-health-monitoring: "{{ longhorn_node_disk_health_monitoring | lower }}"

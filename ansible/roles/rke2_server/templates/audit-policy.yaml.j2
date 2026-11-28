@@ -1,0 +1,29 @@
+# roles/rke2_server: RKE2 control-plane nodes: the first one bootstraps, further ones join one at a time. See the role's README.md.
+apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages: ["RequestReceived"]
+rules:
+  - level: None
+    users: ["system:kube-proxy"]
+    verbs: ["watch"]
+  - level: None
+    userGroups: ["system:nodes"]
+    verbs: ["get", "list", "watch"]
+    resources: [{group: "", resources: ["nodes", "nodes/status", "pods", "pods/status", "configmaps", "secrets", "services", "endpoints"]}]
+  - level: None
+    resources: [{group: "coordination.k8s.io", resources: ["leases"]}, {group: "", resources: ["events"]}]
+  - level: None
+    nonResourceURLs: ["/healthz*", "/livez*", "/readyz*", "/version", "/metrics", "/openapi*"]
+  - level: Metadata
+    resources:
+      - {group: "", resources: ["secrets", "configmaps", "serviceaccounts/token"]}
+      - {group: "authentication.k8s.io", resources: ["tokenreviews"]}
+      - {group: "", resources: ["pods/exec", "pods/attach", "pods/portforward", "pods/log"]}
+  - level: Request
+    verbs: ["create", "update", "patch", "delete", "deletecollection"]
+    resources:
+      - {group: "rbac.authorization.k8s.io"}
+      - {group: "admissionregistration.k8s.io"}
+      - {group: "certificates.k8s.io"}
+      - {group: "", resources: ["namespaces", "serviceaccounts"]}
+  - level: Metadata

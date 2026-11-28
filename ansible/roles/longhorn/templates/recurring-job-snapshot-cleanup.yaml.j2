@@ -1,0 +1,15 @@
+# roles/longhorn: Longhorn through helm_release, its settings read back from the cluster after the install. See the role's README.md.
+apiVersion: longhorn.io/v1beta2
+kind: RecurringJob
+metadata:
+  name: snapshot-cleanup
+  namespace: {{ longhorn_namespace }}
+spec:
+  name: snapshot-cleanup
+  task: snapshot-cleanup
+  cron: "{{ longhorn_snapshot_cleanup_cron }}"
+  retain: 0
+  concurrency: 1
+  groups:
+    - default
+  labels: {}

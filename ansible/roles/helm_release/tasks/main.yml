@@ -141,6 +141,26 @@
     msg: "{{ _helm_argv | join(' ') }}"
   when: _helm_needs_action | bool
 
+- name: Render the chart for the Pod Security check
+  ansible.builtin.command:
+    argv: "{{ [_helm_argv[0], 'template'] + _helm_argv[3:] | reject('in', ['--atomic', '--create-namespace']) | list }}"
+  environment:
+    KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+  when: _helm_needs_action | bool
+  register: _helm_rendered
+  changed_when: false
+  check_mode: false
+
+- name: Check the rendered pods against the namespace's Pod Security level
+  ansible.builtin.command:
+    argv: [python3, -I, "{{ repo_root }}/scripts/psa-check.py", --rendered, "{{ helm_release_namespace }}"]
+    stdin: "{{ _helm_rendered.stdout }}"
+  environment:
+    KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+  when: _helm_needs_action | bool
+  changed_when: false
+  check_mode: false
+
 # `--atomic` rolls a failed upgrade back when waiting is on.
 - name: Install or upgrade the release
   ansible.builtin.command:

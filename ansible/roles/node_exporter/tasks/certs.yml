@@ -1,0 +1,86 @@
+# roles/node_exporter: node_exporter with textfile collectors for installed packages and failed units. See the role's README.md.
+---
+
+- name: Install the certificate-end collector
+  ansible.builtin.copy:
+    src: node-exporter-certs.py
+    dest: "{{ node_exporter_certs_script }}"
+    owner: root
+    group: root
+    mode: "0755"
+  notify: Restart node-exporter-certs timer
+
+- name: Install the certificate-end service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/node-exporter-certs.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Write the end of the certificates on this machine for node_exporter's textfile collector
+
+      [Service]
+      Type=oneshot
+      ExecStart={{ node_exporter_certs_script }}
+      Environment="CERT_FILES={{ node_exporter_certs_files | join(':') }}"
+      Environment="CERT_OUTPUT={{ node_exporter_certs_metrics_file }}"
+      User=root
+      ProtectSystem=strict
+      ReadWritePaths={{ node_exporter_certs_metrics_file | dirname }}
+      ProtectHome=true
+      PrivateTmp=true
+      NoNewPrivileges=true
+      TimeoutStartSec=90
+  notify: Restart node-exporter-certs timer
+
+- name: Install the certificate-end timer
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/node-exporter-certs.timer
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Write the end of the certificates on this machine every {{ node_exporter_certs_interval }}
+
+      [Timer]
+      OnBootSec=5min
+      OnUnitActiveSec={{ node_exporter_certs_interval }}
+      RandomizedDelaySec=10min
+
+      [Install]
+      WantedBy=timers.target
+  notify: Restart node-exporter-certs timer
+
+- name: Enable and start the certificate-end timer
+  ansible.builtin.systemd_service:
+    name: node-exporter-certs.timer
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: not ansible_check_mode
+
+- name: Apply a pending change before proving anything about it
+  ansible.builtin.meta: flush_handlers
+
+- name: Run the collector once, now
+  ansible.builtin.systemd_service:
+    name: node-exporter-certs.service
+    state: started
+  when: not ansible_check_mode
+
+- name: Read back what the collector wrote
+  ansible.builtin.slurp:
+    src: "{{ node_exporter_certs_metrics_file }}"
+  register: _certs_prom
+  when: not ansible_check_mode
+
+- name: Refuse to leave behind a collector that reads no certificate
+  ansible.builtin.assert:
+    that: "'node_cert_collector_success 1' in (_certs_prom.content | b64decode)"
+    quiet: true
+    fail_msg: >-
+      {{ node_exporter_certs_metrics_file }} on {{ inventory_hostname }} does not say success 1: one of
+      {{ node_exporter_certs_files | join(', ') }} is missing or not a certificate (read_ok 0 in the file names it).
+  when: not ansible_check_mode

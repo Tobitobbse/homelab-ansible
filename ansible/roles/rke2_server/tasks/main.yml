@@ -14,6 +14,16 @@
     group: root
     mode: "0755"
 
+- name: Write the API audit policy (only when rke2_server_audit_enabled)
+  ansible.builtin.template:
+    src: audit-policy.yaml.j2
+    dest: "{{ rke2_audit_policy_path }}"
+    owner: root
+    group: root
+    mode: "0600"
+  when: rke2_server_audit_enabled | bool
+  notify: Restart rke2-server
+
 # Mode 0600 and no diff: the file carries the cluster join token.
 - name: Write the RKE2 server configuration
   ansible.builtin.template:

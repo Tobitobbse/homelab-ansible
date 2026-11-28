@@ -82,6 +82,8 @@
       - >-
         _fw_client.stdout in (host_firewall_allow | selectattr('port', 'equalto', 22)
         | map(attribute='sources') | flatten)
+        or '0.0.0.0/0' in (host_firewall_allow | selectattr('port', 'equalto', 22)
+        | map(attribute='sources') | flatten)
     fail_msg: >-
       This run reaches {{ inventory_hostname }} from
       "{{ '<hidden>' if (host_firewall_hide_addresses | bool) else (_fw_client.stdout | default('')) }}", and the new ruleset lets port 22

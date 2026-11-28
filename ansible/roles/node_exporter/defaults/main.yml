@@ -43,6 +43,11 @@ node_exporter_failed_units_script: /usr/local/sbin/node-exporter-failed-units
 node_exporter_failed_units_metrics_file: "{{ node_exporter_textfile_dir }}/failed_units.prom"
 node_exporter_failed_units_interval: 5min
 
+node_exporter_certs_files: []
+node_exporter_certs_script: /usr/local/sbin/node-exporter-certs
+node_exporter_certs_metrics_file: "{{ node_exporter_textfile_dir }}/certs.prom"
+node_exporter_certs_interval: 12h
+
 # A collector that lists installed source packages and their versions, so a vulnerability check can be done from metrics.
 node_exporter_dpkg_enabled: true
 node_exporter_dpkg_script: /usr/local/sbin/node-exporter-dpkg

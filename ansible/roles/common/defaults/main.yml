@@ -42,3 +42,8 @@ common_disk_grow_pv_slack_bytes: 16777216
 common_fstrim_daily: false
 common_fstrim_time: "03:00:00"
 common_fstrim_delay_minutes: 60
+
+common_journald_limit: false
+common_journald_system_max_use: 500M
+common_journald_system_keep_free: 1G
+common_journald_max_file_size: 64M

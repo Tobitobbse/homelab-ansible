@@ -160,6 +160,23 @@
   ansible.builtin.apt:
     name: "{{ common_packages }}"
     state: present
+  tags: [packages]
+
+- name: Is glances installed
+  ansible.builtin.stat:
+    path: /usr/bin/glances
+  register: _common_glances
+  check_mode: false
+  tags: [packages]
+
+- name: glances is a tool, not a service (stopped, masked)
+  ansible.builtin.systemd:
+    name: glances.service
+    state: stopped
+    enabled: false
+    masked: true
+  when: _common_glances.stat.exists | default(false)
+  tags: [packages]
 
 # Last of the sshd steps: by now the packages and keys are in place.
 - name: sshd password authentication
@@ -177,3 +194,7 @@
 - name: Daily fstrim
   ansible.builtin.import_tasks: fstrim.yml
   tags: [fstrim]
+
+- name: Journal size limit
+  ansible.builtin.import_tasks: journald.yml
+  tags: [journald]
