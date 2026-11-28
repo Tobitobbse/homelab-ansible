@@ -16,11 +16,13 @@ SSH-Schlüsselverzeichnis in git; und Testsuiten, die auch absichtlich beschädi
 laufen lassen.
 
 Dieses Repository ist ein kuratierter, erzeugter Auszug aus einem größeren privaten
-Infrastruktur-Repository. Jeder Abgleich kommt als ein Commit; eine ältere Historie gibt es nicht.
+Infrastruktur-Repository. Jeder Abgleich kommt als ein Commit auf dem vorigen.
 
 ## Inhalt
 
 - [Architektur](#architektur)
+- [Leitgedanken](#leitgedanken)
+- [Rundgang](#rundgang)
 - [Rollen](#rollen)
 - [Schnellstart](#schnellstart)
 - [Grundsätze](#grundsätze)
@@ -30,18 +32,25 @@ Infrastruktur-Repository. Jeder Abgleich kommt als ein Commit; eine ältere Hist
 
 ## Architektur
 
-```mermaid
-flowchart LR
-  A["Verwaltungsrechner<br/>ansible-playbook"] -->|SSH| S["RKE2-Server<br/>etcd, API"]
-  A -->|SSH| W["RKE2-Agents<br/>Anwendungen"]
-  W --> S
-```
+![Architektur: ein Verwaltungsrechner spielt die Rollen über SSH auf Lastverteiler, einen RKE2-Cluster mit repliziertem Speicher und die Hosts drumherum](docs/img/architecture.svg)
 
 Alles andere ist optional und unabhängig vom Rest: Lastverteiler mit virtueller Adresse vor der API,
 ein Zeitserver, einfache VMs mit Host-Firewall, Tang zum Entsperren von Platten, ein Quorum-Zeuge für
 einen Hypervisor-Cluster, ein Verify-Job auf dem Sicherungsserver und Rancher auf einem eigenen
 Cluster. Die Rollentabelle unten nennt sie; das Beispielinventar hat leere Gruppen für die, die es
 nicht nutzt.
+
+## Leitgedanken
+
+![Leitgedanken: aus dem Repository wiederherstellbar, Cattle statt Pets, Prüfungen vor jedem Rollout, ein Fehler der KI kostet keine Daten, Geheimnisse bleiben beim Besitzer](docs/img/principles.svg)
+
+## Rundgang
+
+![Rundgang: Änderung, Tests, Syntaxprüfung, Lint, eigene CI, Vorschau, Rollout, Zurücklesen](docs/img/walkthrough.svg)
+
+Die Bilder werden von einem Skript im privaten Quell-Repository erzeugt, folgen der hellen oder dunklen
+Einstellung deines Browsers und stehen still, wenn du reduzierte Bewegung wünschst. Ihre Beschriftung ist
+englisch.
 
 ## Rollen
 
