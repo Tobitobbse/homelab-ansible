@@ -28,6 +28,7 @@
     # two plays do not overwrite each other's copy. It travels with target_kubeconfig; the roles
     # assert that the two agree (cluster_kubeconfigs maps one to the other).
     target_cluster: main
+    cert_manager_ha: true
 
   pre_tasks:
     # Fail fast and clearly if a prerequisite is missing. Without these checks the first symptom

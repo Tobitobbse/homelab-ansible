@@ -20,7 +20,7 @@ longhorn_replica_soft_anti_affinity: false
 # Replicas may share a disk of one node only when the node-level rule is already met.
 longhorn_replica_disk_soft_anti_affinity: true
 
-longhorn_replica_zone_soft_anti_affinity: true
+longhorn_replica_zone_soft_anti_affinity: false
 
 # No background rebalancing of replicas: data moves only when a rebuild needs it.
 longhorn_replica_auto_balance: "disabled"

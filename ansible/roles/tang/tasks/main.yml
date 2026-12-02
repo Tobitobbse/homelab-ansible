@@ -55,12 +55,20 @@
     creates: "{{ tang_keydir }}/*.jwk"
   notify: Restart tangd.socket
 
+- name: Is tangd.socket installed
+  ansible.builtin.command: systemctl cat tangd.socket
+  register: _tang_unit
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
 - name: Keep tangd.socket enabled and running
   ansible.builtin.systemd:
     name: tangd.socket
     enabled: true
     state: started
     daemon_reload: true
+  when: not ansible_check_mode or _tang_unit.rc == 0
 
 # Flush the handlers here so the read-back below talks to the configuration this run wrote.
 - name: Apply a pending restart now, before the read-back
@@ -82,7 +90,7 @@
 
 - name: Fail if the advertisement is not a signed key set
   ansible.builtin.assert:
-    that: "'\"signatures\"' in _tang_adv.content and '\"payload\"' in _tang_adv.content"
+    that: "'\"payload\"' in _tang_adv.content and ('\"signature\"' in _tang_adv.content or '\"signatures\"' in _tang_adv.content)"
     fail_msg: "Tang on {{ inventory_hostname }}:{{ tang_port }} answered, but not with a JWS advertisement. Do not bind a disk to it."
     success_msg: "Tang on {{ inventory_hostname }} serves a signed advertisement."
     quiet: true

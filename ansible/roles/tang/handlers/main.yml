@@ -6,3 +6,4 @@
     name: tangd.socket
     daemon_reload: true
     state: restarted
+  when: not ansible_check_mode or (_tang_unit.rc | default(1)) == 0
