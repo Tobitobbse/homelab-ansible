@@ -18,6 +18,9 @@ kubelet-arg:
   - "eviction-minimum-reclaim=nodefs.available={{ rke2_eviction_minimum_reclaim }},imagefs.available={{ rke2_eviction_minimum_reclaim }}"
   - "image-gc-high-threshold={{ rke2_image_gc_high_percent }}"
   - "image-gc-low-threshold={{ rke2_image_gc_low_percent }}"
+{% if rke2_kubelet_strong_ciphers | bool %}
+  - "tls-cipher-suites=TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305"
+{% endif %}
 {% if artifact_proxy_enabled | bool and artifact_proxy_strict | bool %}
 
 disable-default-registry-endpoint: true

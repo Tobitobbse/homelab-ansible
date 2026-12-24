@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import urllib.parse
+import urllib.request
 
 # Prometheus is reached through the Kubernetes API server's service proxy, so no port-forward, ingress
 # or credential of its own is needed: whoever can run kubectl can ask. PROM_NAMESPACE and
@@ -104,6 +105,13 @@ def load_problems(query, range_s=None, step_s=None):
 
 # The one place that talks to the cluster. Tests replace it with a function that returns a canned answer.
 def _real_runner(args):
+    base = os.environ.get("PROM_URL")
+    if base:
+        try:
+            with urllib.request.urlopen(base.rstrip("/") + "/api/v1/" + args[0][len(PROXY):], timeout=30) as resp:
+                return 0, resp.read().decode("utf-8"), ""
+        except (OSError, ValueError) as e:
+            return 1, "", f"{base}: {e}"
     r = subprocess.run(["kubectl", "get", "--raw", *args], capture_output=True, text=True, timeout=90)
     return r.returncode, r.stdout, r.stderr
 
@@ -272,6 +280,42 @@ def self_test():
     load("N an @ timestamp is refused", "x @ 1700000000", False, "@ <timestamp>")
     load("O an unreadable window is refused, not passed", "x[abc]", False, "not one this tool can read")
     load("P a compound duration is summed (1d1h is over 24 h)", "x[1d1h]", False, "selector window")
+    import http.server
+    import threading
+    seen = []
+
+    class Own(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(self.path)
+            ok = self.path == "/api/v1/query?query=own_series"
+            self.send_response(200 if ok else 503)
+            self.end_headers()
+            self.wfile.write(b'{"status":"success","data":{"resultType":"vector","result":[{"metric":{"own":"1"},"value":[0,"7"]}]}}' if ok else b"")
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), Own)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    before = os.environ.get("PROM_URL")
+    os.environ["PROM_URL"] = f"http://127.0.0.1:{srv.server_port}/"
+    try:
+        got = query_instant("own_series")
+        try:
+            query_instant("other")
+            refused = False
+        except RuntimeError:
+            refused = True
+    finally:
+        os.environ.pop("PROM_URL") if before is None else os.environ.update(PROM_URL=before)
+        srv.shutdown()
+        srv.server_close()
+    for label, ok in (("Q1 PROM_URL asks that server, not kubectl", got == [{"metric": {"own": "1"}, "value": [0, "7"]}] and seen[0] == "/api/v1/query?query=own_series"),
+                      ("Q2 an HTTP error there is a refusal, never an empty answer", refused)):
+        total += 1
+        print(("OK   " if ok else "FAIL ") + label)
+        fails += not ok
+
     def run(argv, rc=0, out="", err_=""):
         nonlocal fails, total
         o, e = io.StringIO(), io.StringIO()
@@ -302,6 +346,7 @@ def self_test():
               "resultType": "matrix", "result": [{"metric": {"instance": "a"},
                                                   "values": [[1789996400, "1"], [1789996460, "3"]]}]}})),
           0, "min=1 avg=2 max=3")
+
     print(f"{'OK' if not fails else 'FAIL'}  self-test: {total - fails} of {total} cases as expected")
     return 1 if fails else 0
 

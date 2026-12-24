@@ -73,8 +73,10 @@
     helm_release_chart: vertical-pod-autoscaler
     helm_release_repo: https://kubernetes.github.io/autoscaler
     helm_release_version: "{{ vertical_pod_autoscaler_chart_version }}"
+    helm_release_crds: none
     helm_release_namespace: "{{ vertical_pod_autoscaler_namespace }}"
     helm_release_values_file: "{{ helm_values_cluster_dir }}/vertical-pod-autoscaler.yaml"
+    helm_release_values_template: values.yaml.j2
     helm_release_values_rendered_changed: "{{ _vpa_values is changed }}"
 
 # Skipped in --check: nothing was installed.
@@ -168,7 +170,7 @@
       {%- if _vpa_objects.rc == 0 -%}
         {%- for v in (_vpa_objects.stdout | from_json)['items'] -%}
           {%- for c in (v.status | default({})).get('conditions', []) -%}
-            {%- if c.type == 'ConfigUnsupported' and c.status == 'True' -%}
+            {%- if c.type == 'ConfigUnsupported' and c.status == 'True' and 'does not exist' not in (c.message | default('')) -%}
               {%- set _ = bad.append(v.metadata.namespace ~ '/' ~ v.metadata.name) -%}
             {%- endif -%}
           {%- endfor -%}

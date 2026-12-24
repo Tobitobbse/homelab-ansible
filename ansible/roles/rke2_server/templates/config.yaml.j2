@@ -33,14 +33,19 @@ etcd-arg:
   - "listen-metrics-urls=http://0.0.0.0:2381"
 {% endif %}
 
-{% if rke2_server_audit_enabled | bool %}
+{% if rke2_server_audit_enabled | bool or rke2_server_deny_external_ips | bool %}
 kube-apiserver-arg:
+{% endif %}
+{% if rke2_server_audit_enabled | bool %}
   - "audit-policy-file={{ rke2_audit_policy_path }}"
   - "audit-log-path={{ rke2_audit_log_path }}"
   - "audit-log-maxage=30"
-  - "audit-log-maxbackup=5"
+  - "audit-log-maxbackup=10"
   - "audit-log-maxsize=100"
 
+{% endif %}
+{% if rke2_server_deny_external_ips | bool %}
+  - "enable-admission-plugins=NodeRestriction,DenyServiceExternalIPs"
 {% endif %}
 # Keep ordinary workloads off the control plane.
 {% if rke2_taint_servers %}
@@ -54,6 +59,13 @@ disable:
   - "{{ component }}"
 {% endfor %}
 {% endif %}
+{% if rke2_cni | length > 0 %}
+
+cni:
+{% for plugin in rke2_cni %}
+  - "{{ plugin }}"
+{% endfor %}
+{% endif %}
 
 # Reservations and thresholds; see rke2_common for the checks on their values.
 kubelet-arg:
@@ -64,6 +76,9 @@ kubelet-arg:
   - "eviction-minimum-reclaim=nodefs.available={{ rke2_eviction_minimum_reclaim }},imagefs.available={{ rke2_eviction_minimum_reclaim }}"
   - "image-gc-high-threshold={{ rke2_image_gc_high_percent }}"
   - "image-gc-low-threshold={{ rke2_image_gc_low_percent }}"
+{% endif %}
+{% if rke2_kubelet_strong_ciphers | bool %}
+  - "tls-cipher-suites=TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305"
 {% endif %}
 # In strict mode the default registry endpoint is removed so a failing mirror cannot be bypassed silently.
 {% if artifact_proxy_enabled | bool and artifact_proxy_strict | bool %}

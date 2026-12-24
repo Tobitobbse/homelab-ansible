@@ -1,4 +1,4 @@
-# roles/node_exporter: node_exporter with textfile collectors for installed packages and failed units. See the role's README.md.
+# roles/node_exporter: node_exporter with textfile collectors for installed packages, failed units and certificate expiry. See the role's README.md.
 
 # An unprivileged system account without a shell or home: the exporter reads metrics, it needs no privilege.
 - name: Create the node_exporter system user
@@ -214,7 +214,7 @@
 - name: End of the certificates on this machine
   ansible.builtin.include_tasks: certs.yml
   when:
-    - node_exporter_certs_files | length > 0
+    - (node_exporter_certs_files | length > 0) or (node_exporter_certs_endpoints | length > 0)
     - "'textfile' in node_exporter_collectors_enable"
 
 - name: Installed packages for a vulnerability check

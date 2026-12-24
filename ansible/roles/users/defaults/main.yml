@@ -6,3 +6,7 @@ managed_users: []
 # Directory of committed public keys, one file per local user, host and remote account (roles/ssh_keys writes them).
 # The accounts' authorized_keys are set to exactly these files.
 authorized_keys_registry: "{{ repo_root }}/ansible/files/authorized_keys"
+
+# Groups whose hosts do not get an account's sudo_nopasswd, per account: {deploy: [rke2_servers]}. On a control-plane node
+# root can read the cluster's CA keys.
+users_sudo_except_groups: {}

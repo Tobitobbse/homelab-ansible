@@ -50,6 +50,75 @@
     enabled: false
   when: _fw_nftsvc.stdout | trim == 'enabled'
 
+# Its stop command flushes every table too, so an empty ExecStop goes in first. Masked, a package upgrade cannot start it again.
+- name: Stop and mask nftables.service without flushing the ruleset
+  when: _fw_nftsvc.stdout | trim not in ['masked', 'not-found', '']
+  block:
+    - name: Create the drop-in directory of nftables.service
+      ansible.builtin.file:
+        path: /etc/systemd/system/nftables.service.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Take the ruleset flush out of the stop of nftables.service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/nftables.service.d/10-no-flush.conf
+        content: |
+          [Service]
+          ExecStop=
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Make systemd read the drop-in
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+    - name: Read which stop command systemd would run now
+      ansible.builtin.command: systemctl show -p ExecStop --value nftables.service
+      register: _fw_nftsvc_stop
+      check_mode: false
+      changed_when: false
+
+    - name: Refuse to stop nftables.service while its stop still flushes the ruleset
+      ansible.builtin.assert:
+        that: _fw_nftsvc_stop.stdout | trim | length == 0
+        fail_msg: >-
+          {{ inventory_hostname }}: systemd still has a stop command for nftables.service
+          ({{ _fw_nftsvc_stop.stdout }}) although /etc/systemd/system/nftables.service.d/10-no-flush.conf empties it.
+          Stopping it now would flush every nftables table. Nothing was stopped; another drop-in must be adding it back
+          (`systemctl cat nftables.service`).
+        quiet: true
+      when: not ansible_check_mode
+
+    - name: Stop nftables.service (its tables stay in the kernel)
+      ansible.builtin.systemd_service:
+        name: nftables.service
+        state: stopped
+
+    - name: Mask nftables.service
+      ansible.builtin.systemd_service:
+        name: nftables.service
+        masked: true
+
+- name: Read back whether nftables.service is masked
+  ansible.builtin.command: systemctl is-enabled nftables.service
+  register: _fw_nftsvc_after
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
+- name: Fail unless nftables.service is masked
+  ansible.builtin.assert:
+    that: _fw_nftsvc_after.stdout | trim == 'masked'
+    fail_msg: >-
+      {{ inventory_hostname }}: nftables.service is "{{ _fw_nftsvc_after.stdout | trim }}", not masked. A package upgrade
+      could start it, and its `flush ruleset` would delete this host's firewall.
+    quiet: true
+  when: not ansible_check_mode
+
 # An empty source list cannot be expressed in nft and would be a port nobody can reach; a missing SSH entry would lock the host.
 - name: Check that every entry of host_firewall_allow is complete
   ansible.builtin.assert:
@@ -155,9 +224,16 @@
   changed_when: false
   failed_when: false
 
+- name: Read whether the table is in the kernel at all
+  ansible.builtin.command: nft list table inet host_firewall
+  register: _fw_before
+  check_mode: false
+  changed_when: false
+  failed_when: false
+
 - name: Decide whether a ruleset has to be loaded
   ansible.builtin.set_fact:
-    _fw_apply: "{{ _fw_cmp.rc != 0 or _fw_active.stdout != 'active' or _fw_unit is changed }}"
+    _fw_apply: "{{ _fw_cmp.rc != 0 or _fw_active.stdout != 'active' or _fw_unit is changed or _fw_before.rc != 0 }}"
 
 - name: Report what a real run would do
   ansible.builtin.debug:

@@ -18,6 +18,7 @@
   loop:
     - /etc/systemd/system/tangd.socket.d
     - /etc/systemd/system/tangd@.service.d
+    - /etc/systemd/system/sockets.target.d
 
 # A drop-in instead of an edited unit file: a package upgrade replaces the unit, not the drop-in.
 - name: Listen on tang_port
@@ -46,6 +47,16 @@
   loop_control:
     label: "{{ item.unit }}"
   notify: Restart tangd.socket
+
+- name: Keep tangd.socket running
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/sockets.target.d/tangd-uphold.conf
+    content: |
+      [Unit]
+      Upholds=tangd.socket
+    owner: root
+    group: root
+    mode: "0644"
 
 # Generated ONCE: a new key set would orphan every disk bound to the old one. `creates` makes
 # the task idempotent.

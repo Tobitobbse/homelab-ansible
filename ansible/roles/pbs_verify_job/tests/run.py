@@ -114,7 +114,7 @@ with tempfile.TemporaryDirectory() as t:
     r, s = run(tmp, [drift], check_mode=True)
     check("role, schedule drifted, --check: reports update (PLAY RECAP changed=1), writes nothing",
           r.returncode == 0 and s == [drift] and changed(r) == 1 and "update" in r.stdout and "daily" in r.stdout,
-          r.stdout[-600:])
+          f"rc={r.returncode} changed={changed(r)} state_kept={s == [drift]} | {r.stdout[-600:]} | stderr: {r.stderr[-400:]}")
     r, s = run(tmp, [drift])
     check("role, schedule drifted: fixed, comment kept, changed=1",
           r.returncode == 0 and changed(r) == 1 and s == [dict(drift, schedule="daily")], r.stdout[-600:] + str(s))

@@ -47,3 +47,5 @@ common_journald_limit: false
 common_journald_system_max_use: 500M
 common_journald_system_keep_free: 1G
 common_journald_max_file_size: 64M
+# logrotate rotates any log over this size at its next run, whatever interval the log has. Set together with the journal limit.
+common_logrotate_maxsize: 50M

@@ -1,5 +1,8 @@
 # roles/rke2_etcd_offsite: a copy of the RKE2 etcd snapshots off the cluster. See the role's README.md.
 
+# The public half of an age key pair (age1...). The role refuses to run without it; keep the private half off these hosts.
+rke2_etcd_offsite_age_recipient: ""
+
 # Example address of the NFS server; set it to your own. The export must be writable by root from the control-plane nodes.
 rke2_etcd_offsite_nfs_server: "192.0.2.10"
 rke2_etcd_offsite_nfs_path: "/srv/nfs/etcd-backups"
@@ -7,8 +10,12 @@ rke2_etcd_offsite_mount: "/mnt/etcd-backup"
 
 # Bundles kept per host.
 rke2_etcd_offsite_keep: 14
+# Bytes kept per host, beside the count below: take the size of the share divided by the number of hosts, less one bundle
+# in flight. A share that fills up stays full, because a failed run deletes nothing.
+rke2_etcd_offsite_max_bytes: 10737418240
 # Retention refuses to delete anything if the new bundle is more than this percent smaller than the last good one.
-rke2_etcd_offsite_shrink_pct: 30
+# Generous on purpose: RKE2 defragments etcd when it starts, and that alone can shrink a snapshot by more than half.
+rke2_etcd_offsite_shrink_pct: 70
 # Seconds. A newer-than-this snapshot is required, otherwise the run fails: copying a stale snapshot would hide that snapshotting stopped.
 rke2_etcd_offsite_max_snapshot_age: 54000
 

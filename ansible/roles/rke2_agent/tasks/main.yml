@@ -47,6 +47,9 @@
     - not ansible_check_mode
     - not _rke2_binary.stat.exists
 
+- name: Say loudly when the pinned version is not the installed one
+  ansible.builtin.import_tasks: ../../rke2_server/tasks/running-version.yml
+
 - name: Ensure the rke2-agent service is enabled and running
   ansible.builtin.service:
     name: rke2-agent

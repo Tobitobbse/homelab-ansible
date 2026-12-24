@@ -21,6 +21,8 @@ defaultSettings:
 
   nodeDrainPolicy: "{{ longhorn_node_drain_policy }}"
 
+  offlineReplicaRebuilding: {{ longhorn_offline_replica_rebuilding | lower }}
+
   replicaSoftAntiAffinity: {{ longhorn_replica_soft_anti_affinity | lower }}
 
   replicaDiskSoftAntiAffinity: {{ longhorn_replica_disk_soft_anti_affinity | lower }}

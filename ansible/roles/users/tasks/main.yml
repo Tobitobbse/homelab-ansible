@@ -1,5 +1,20 @@
 # roles/users: accounts from one list; authorized_keys set to exactly the committed key registry. See the role's README.md.
 
+- name: Build the account registry without password_hash
+  ansible.builtin.set_fact:
+    managed_users_public: >-
+      {{ managed_users
+         | map('dict2items')
+         | map('rejectattr', 'key', 'equalto', 'password_hash')
+         | map('items2dict')
+         | list }}
+
+- name: Report which accounts have a password_hash to validate
+  ansible.builtin.debug:
+    msg: >-
+      Checking password_hash format for:
+      {{ managed_users | selectattr('password_hash', 'defined') | map(attribute='name') | list }}
+
 # A hash that came out of a tool with an empty input (for example <NULL>) would become the account's password string.
 # The pattern accepts SHA-256, SHA-512 and yescrypt hashes, or the lock marker "!".
 - name: Refuse a password_hash that is not a crypt hash
@@ -17,6 +32,11 @@
   loop: "{{ managed_users }}"
   loop_control:
     label: "{{ item.name }}"
+  no_log: true
+
+- name: Report which accounts are being created or updated
+  ansible.builtin.debug:
+    msg: "Managed accounts: {{ managed_users_public | map(attribute='name') | list }}"
 
 # update_password: always makes the configured hash authoritative (a changed password in the vault takes effect on the next run).
 # append: true adds the listed groups without removing others.
@@ -33,6 +53,7 @@
   loop: "{{ managed_users }}"
   loop_control:
     label: "{{ item.name }}"
+  no_log: true
 
 # A drop-in per account, validated with visudo before it is installed: a syntax error in a sudoers file would lock everyone out of sudo.
 - name: Grant passwordless sudo where configured
@@ -43,19 +64,22 @@
     group: root
     mode: "0440"
     validate: "visudo -cf %s"
-  loop: "{{ managed_users | selectattr('sudo_nopasswd', 'defined') | selectattr('sudo_nopasswd') | list }}"
+  loop: "{{ managed_users_public | selectattr('sudo_nopasswd', 'defined') | selectattr('sudo_nopasswd') | list }}"
   loop_control:
     label: "{{ item.name }}"
+  when: users_sudo_except_groups[item.name] | default([]) | intersect(group_names) | length == 0
 
 # The role converges both ways: an account whose flag was removed loses the drop-in.
 - name: Remove passwordless sudo where it is not configured
   ansible.builtin.file:
     path: "/etc/sudoers.d/{{ item.name }}"
     state: absent
-  loop: "{{ managed_users | rejectattr('sudo_nopasswd', 'defined') | list
-            + managed_users | selectattr('sudo_nopasswd', 'defined') | rejectattr('sudo_nopasswd') | list }}"
+  loop: "{{ managed_users_public }}"
   loop_control:
     label: "{{ item.name }}"
+  when: >-
+    not (item.sudo_nopasswd | default(false) | bool)
+    or users_sudo_except_groups[item.name] | default([]) | intersect(group_names) | length > 0
 
 # fileglob runs on the control node, where the registry lives. The file name carries the account and the host, so a key can only match its own destination.
 - name: Collect the registry keys for each account on this host
@@ -65,7 +89,7 @@
            item.name: query('fileglob', authorized_keys_registry ~ '/*--' ~ item.name
                                         ~ '@' ~ inventory_hostname_short ~ '_ed25519.pub')
          }) }}
-  loop: "{{ managed_users }}"
+  loop: "{{ managed_users_public }}"
   loop_control:
     label: "{{ item.name }}"
 
@@ -79,9 +103,33 @@
       commit the result), or drop your own key in — see the README there.
       Refusing to replace authorized_keys with nothing.
     quiet: true
-  loop: "{{ managed_users }}"
+  loop: "{{ managed_users_public }}"
   loop_control:
     label: "{{ item.name }}"
+
+- name: Determine which managed accounts already exist
+  ansible.builtin.command: "getent passwd {{ item.name }}"
+  register: _users_getent
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  loop: "{{ managed_users_public }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Note which accounts do not exist yet
+  ansible.builtin.set_fact:
+    _users_missing: "{{ _users_getent.results | rejectattr('rc', 'equalto', 0) | map(attribute='item.name') | list }}"
+
+- name: Say what check mode cannot show for an account that does not exist yet
+  ansible.builtin.debug:
+    msg: >-
+      Check mode — account {{ item }} does not exist yet; a real run creates it
+      and installs {{ _user_keys[item] | length }} key(s).
+  loop: "{{ _users_missing }}"
+  loop_control:
+    label: "{{ item }}"
+  when: ansible_check_mode
 
 # exclusive: true removes any key that is not in the registry. The registry in the repository is the only source of truth.
 - name: Set each account's authorized_keys to exactly the registry
@@ -92,15 +140,16 @@
       {% endfor %}
     state: present
     exclusive: true
-  loop: "{{ managed_users }}"
+  loop: "{{ managed_users_public }}"
   loop_control:
     label: "{{ item.name }} <- {{ _user_keys[item.name] | map('basename') | list }}"
+  when: not ansible_check_mode or item.name not in _users_missing
 
 # A per-user ~/.bash_aliases would shadow the system-wide aliases and drift from them.
 - name: Remove the per-user alias file the system-wide one replaced
   ansible.builtin.file:
     path: "/home/{{ item.name }}/.bash_aliases"
     state: absent
-  loop: "{{ managed_users }}"
+  loop: "{{ managed_users_public }}"
   loop_control:
     label: "{{ item.name }}"

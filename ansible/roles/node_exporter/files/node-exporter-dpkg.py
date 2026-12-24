@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# roles/node_exporter: node_exporter with textfile collectors for installed packages and failed units. See the role's README.md.
+# roles/node_exporter: node_exporter with textfile collectors for installed packages, failed units and certificate expiry. See the role's README.md.
 import os
 import re
 import subprocess
@@ -18,13 +18,15 @@ def esc(v):
 # One dpkg-query call lists every package with its source package and version. Only installed packages (status ii) count.
 def collect(query, release):
     p = subprocess.run([query, "-W", "-f", FMT], capture_output=True, text=True, timeout=60, check=True)
-    sources, bins = set(), {}
+    sources, bins, held = set(), {}, []
     for line in p.stdout.splitlines():
         f = line.split("\t")
         if len(f) != 5:
             raise ValueError(f"unexpected dpkg-query line: {line[:80]!r}")
         status, binary, ver, src, sver = f
-        if not status.startswith("ii"):
+        if status.startswith("hi"):
+            held.append(binary.split(":")[0])
+        elif not status.startswith("ii"):
             continue
         bins[binary.split(":")[0]] = ver
         src = src or binary.split(":")[0]
@@ -33,16 +35,46 @@ def collect(query, release):
     if not bins:
         raise ValueError("dpkg-query listed no installed package")
     kernel = next(((n, bins[n]) for n in (t.format(r=release) for t in OWNER) if n in bins), None)
-    return sources, kernel
+    nokmod = None
+    if any(b.startswith("nvidia-utils-") for b in bins):
+        rels = [b[len("linux-image-"):] for b in bins if re.match(r"linux-image-\d", b)]
+        nokmod = sum(1 for r in rels if not any(re.match(r"linux-modules-nvidia-.*-" + re.escape(r) + "$", b) for b in bins))
+    return sources, kernel, held, nokmod
 
-def render(sources, kernel, release, now):
+def upgradable(apt_cache, held):
+    if not held:
+        return 0
+    try:
+        p = subprocess.run([apt_cache, "policy", *held], capture_output=True, text=True, timeout=60, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    inst = cand = None
+    n = seen = 0
+    for line in p.stdout.splitlines():
+        m = re.match(r"\s+(Installed|Candidate): (\S+)", line)
+        if m and m.group(1) == "Installed":
+            inst = m.group(2)
+        elif m:
+            seen += 1
+            n += cand_differs(inst, m.group(2))
+    return n if seen == len(held) else None
+
+def cand_differs(inst, cand):
+    return int(cand not in ("(none)", inst))
+
+def render(sources, kernel, release, now, held=(), up=None, nokmod=None):
     out = ["# HELP node_dpkg_source_info Installed source package and version (kernel packages excluded).",
            "# TYPE node_dpkg_source_info gauge"]
     out += [f'node_dpkg_source_info{{source="{esc(s)}",version="{esc(v)}"}} 1' for s, v in sorted(sources)]
     if kernel:
         out += ["# TYPE node_dpkg_kernel_info gauge",
                 f'node_dpkg_kernel_info{{package="{esc(kernel[0])}",version="{esc(kernel[1])}",release="{esc(release)}"}} 1']
-    out += ["# TYPE node_dpkg_sources gauge", f"node_dpkg_sources {len(sources)}"]
+    out += ["# TYPE node_dpkg_sources gauge", f"node_dpkg_sources {len(sources)}",
+            "# TYPE node_dpkg_held_packages gauge", f"node_dpkg_held_packages {len(held)}"]
+    if up is not None:
+        out += ["# TYPE node_dpkg_held_upgradable gauge", f"node_dpkg_held_upgradable {up}"]
+    if nokmod is not None:
+        out += ["# TYPE node_dpkg_kernel_without_nvidia_module gauge", f"node_dpkg_kernel_without_nvidia_module {nokmod}"]
     return out + footer(1, now)
 
 def footer(ok, now):
@@ -55,7 +87,8 @@ def main(env=os.environ):
     release = env.get("DPKG_RELEASE") or os.uname().release
     now, rc = time.time(), 0
     try:
-        lines = render(*collect(env.get("DPKG_QUERY", "/usr/bin/dpkg-query"), release)[:2], release, now)
+        sources, kernel, held, nokmod = collect(env.get("DPKG_QUERY", "/usr/bin/dpkg-query"), release)
+        lines = render(sources, kernel, release, now, held, upgradable(env.get("APT_CACHE", "/usr/bin/apt-cache"), held), nokmod)
     except Exception as exc:
         print(f"FAIL node-exporter-dpkg: {type(exc).__name__}: {exc}", file=sys.stderr)
         lines, rc = footer(0, now), 1

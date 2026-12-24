@@ -6,9 +6,10 @@
       - common_journald_system_max_use is match('^[1-9][0-9]*[KMGT]$')
       - common_journald_system_keep_free is match('^[1-9][0-9]*[KMGT]$')
       - common_journald_max_file_size is match('^[1-9][0-9]*[KMGT]$')
+      - common_logrotate_maxsize is match('^[1-9][0-9]*[KMGT]$')
     quiet: true
     fail_msg: >-
-      common_journald_* must be a size like 500M or 64M (digits, no zero, one of K M G T). An empty value would make journald
+      common_journald_* and common_logrotate_maxsize must be a size like 500M or 64M (digits, no zero, one of K M G T). An empty value would make journald
       fall back to its own default, which is the thing this file exists to replace.
   when: common_journald_limit | bool
 
@@ -33,4 +34,14 @@
       SystemKeepFree={{ common_journald_system_keep_free }}
       SystemMaxFileSize={{ common_journald_max_file_size }}
   notify: Restart systemd-journald
+  when: common_journald_limit | bool
+
+- name: Make logrotate rotate any log over a size, whatever its interval
+  ansible.builtin.lineinfile:
+    path: /etc/logrotate.conf
+    regexp: '^maxsize\s'
+    line: "maxsize {{ common_logrotate_maxsize }}"
+    insertbefore: '^include\s'
+    firstmatch: true
+    state: present
   when: common_journald_limit | bool

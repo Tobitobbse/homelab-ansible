@@ -29,6 +29,10 @@ haproxy_vrrp_fall_weight: -60
 haproxy_stats_enabled: true
 haproxy_stats_port: 8404
 
+# A listener on 127.0.0.1 that keepalived asks: it answers only while HAProxy serves requests, a running process
+# alone is not enough.
+haproxy_health_port: 8405
+
 # Where the vm_certificate role puts the certificate for this listener. The listener switches to
 # TLS only if the file is actually there (see the stat in tasks/main.yml), so setting this is a
 # wish, not a requirement. /metrics lives on the same port, so encrypting the page comes almost

@@ -58,6 +58,7 @@
 
 # Single binary on one node, filesystem storage: the simplest deployment that keeps logs on
 # a volume. The chart is installed by version and its checksum is pinned in the inventory.
+# `helm_release_crds: leave`: the chart's two CRDs belong to a subchart these values leave off.
 - name: Install Loki
   ansible.builtin.include_role:
     name: helm_release
@@ -66,9 +67,11 @@
     helm_release_chart: loki
     helm_release_repo: https://grafana-community.github.io/helm-charts
     helm_release_version: "{{ loki_chart_version }}"
+    helm_release_crds: leave
     helm_release_namespace: "{{ loki_namespace }}"
     helm_release_create_namespace: false
     helm_release_values_file: "{{ helm_values_cluster_dir }}/loki.yaml"
+    helm_release_values_template: values.yaml.j2
     helm_release_values_rendered_changed: "{{ _loki_values is changed }}"
 
 # Skipped in --check: nothing was installed.

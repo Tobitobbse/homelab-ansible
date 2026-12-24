@@ -21,6 +21,7 @@
       - diff
       - --server-side
       - --force-conflicts
+      - "--field-manager={{ kubectl_apply_field_manager }}"
       - "{{ _kubectl_apply_flag }}"
       - "{{ _kubectl_apply_source }}"
     stdin: "{{ kubectl_apply_manifest if kubectl_apply_manifest | length > 0 else omit }}"
@@ -68,6 +69,7 @@
       - apply
       - --server-side
       - --force-conflicts
+      - "--field-manager={{ kubectl_apply_field_manager }}"
       - "{{ _kubectl_apply_flag }}"
       - "{{ _kubectl_apply_source }}"
     stdin: "{{ kubectl_apply_manifest if kubectl_apply_manifest | length > 0 else omit }}"
@@ -86,6 +88,7 @@
       - diff
       - --server-side
       - --force-conflicts
+      - "--field-manager={{ kubectl_apply_field_manager }}"
       - "{{ _kubectl_apply_flag }}"
       - "{{ _kubectl_apply_source }}"
     stdin: "{{ kubectl_apply_manifest if kubectl_apply_manifest | length > 0 else omit }}"

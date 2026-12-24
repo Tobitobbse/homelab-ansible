@@ -13,6 +13,10 @@ longhorn_node_down_pod_deletion_policy: "do-nothing"
 # A drain waits while the node holds the last healthy replica of a volume.
 longhorn_node_drain_policy: "block-if-contains-last-replica"
 
+# A detached volume gets its missing replica back too. With the default (false) a volume that is mounted only during a
+# nightly job stays at one copy, and its robustness reads "unknown", not "degraded".
+longhorn_offline_replica_rebuilding: true
+
 # Hard anti-affinity: two replicas of one volume never share a node. With fewer nodes than
 # replicas a volume would stay degraded; lower the replica count instead of loosening this.
 longhorn_replica_soft_anti_affinity: false
@@ -20,7 +24,9 @@ longhorn_replica_soft_anti_affinity: false
 # Replicas may share a disk of one node only when the node-level rule is already met.
 longhorn_replica_disk_soft_anti_affinity: true
 
-longhorn_replica_zone_soft_anti_affinity: false
+# Zones are the node label topology.kubernetes.io/zone. Nodes without it count as one zone, so set
+# this to false only after labelling: otherwise a volume gets one replica and stays degraded.
+longhorn_replica_zone_soft_anti_affinity: true
 
 # No background rebalancing of replicas: data moves only when a rebuild needs it.
 longhorn_replica_auto_balance: "disabled"
@@ -42,7 +48,10 @@ longhorn_remove_snapshots_during_filesystem_trim: false
 # Weekly filesystem trim (RecurringJob), at a quiet hour of the cluster's time zone.
 longhorn_trim_cron: "0 3 * * 0"
 
-longhorn_orphan_resource_auto_deletion: "replica-data"
+# Empty (Longhorn's default): a replica directory without a Replica object stays on the disk until you delete it.
+# Naming replica data here makes Longhorn delete such directories by itself minutes later. Do not do that if you may ever
+# rebuild the cluster and keep the disks, or restore an older etcd snapshot: a directory can then be a volume's last copy.
+longhorn_orphan_resource_auto_deletion: ""
 longhorn_snapshot_cleanup_cron: "0 4 * * 0"
 
 # A cordoned node gets no new replicas.
@@ -69,6 +78,7 @@ longhorn_deleting_confirmation_flag: false
 longhorn_pinned_settings:
   node-down-pod-deletion-policy: "{{ longhorn_node_down_pod_deletion_policy }}"
   node-drain-policy: "{{ longhorn_node_drain_policy }}"
+  offline-replica-rebuilding: "{{ longhorn_offline_replica_rebuilding | lower }}"
   replica-soft-anti-affinity: "{{ longhorn_replica_soft_anti_affinity | lower }}"
   replica-disk-soft-anti-affinity: "{{ longhorn_replica_disk_soft_anti_affinity | lower }}"
   replica-zone-soft-anti-affinity: "{{ longhorn_replica_zone_soft_anti_affinity | lower }}"

@@ -15,6 +15,10 @@ helm_release_create_namespace: true
 # Optional values file; it is compared with the live values to decide whether an upgrade is needed.
 helm_release_values_file: ""
 
+# The template behind the values file. With it a check run renders the new values to a temporary file and checks
+# the pods against Pod Security already then.
+helm_release_values_template: ""
+
 # Set by a caller that renders the values file during the run, so check mode can still report a difference.
 helm_release_values_rendered_changed: false
 
@@ -22,5 +26,12 @@ helm_release_values_rendered_changed: false
 helm_release_wait: true
 helm_release_timeout: "5m"
 
+# `apply`: upgrade the CRDs in the chart's `crds/` directory before Helm runs. `leave`: somebody else does,
+# or they belong to a subchart that is switched off. `none`: the chart ships none there, and the run stops if it does.
+helm_release_crds: none
+
 # Extra `key=value` pairs passed as --set.
 helm_release_set: []
+
+# A program on the control node that helm pipes the rendered manifests through. Empty: none.
+helm_release_post_renderer: ""

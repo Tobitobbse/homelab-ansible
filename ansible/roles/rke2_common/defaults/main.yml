@@ -45,6 +45,13 @@ rke2_eviction_hard_nodefs_inodes: "5%"
 
 rke2_eviction_minimum_reclaim: "0%"
 
+# now: a changed configuration restarts RKE2 in the same run. with_reboot: the run only marks the node as
+# needing a reboot, and the change takes effect with your next rolling reboot.
+rke2_restart: now
+
 # Extra taints and labels for this node; used by the agent role.
 rke2_node_taints: []
 rke2_node_labels: []
+
+# On limits the kubelet's TLS to the cipher suites the CIS Kubernetes benchmark lists as strong.
+rke2_kubelet_strong_ciphers: false

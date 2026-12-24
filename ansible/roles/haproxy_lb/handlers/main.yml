@@ -6,6 +6,7 @@
   ansible.builtin.service:
     name: haproxy
     state: reloaded
+  ignore_errors: "{{ ansible_check_mode }}"
 
 # keepalived re-reads its configuration only at start, so it has to restart. A restart on the
 # MASTER briefly hands the VIP to the backup and takes it back: a short blip, and a free
@@ -14,3 +15,4 @@
   ansible.builtin.service:
     name: keepalived
     state: restarted
+  ignore_errors: "{{ ansible_check_mode }}"

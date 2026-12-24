@@ -13,7 +13,7 @@ global_defs {
 # `weight`, so the peer takes the address. Two failures and two successes in a row flip it, which
 # keeps one missed check from causing a failover.
 vrrp_script chk_haproxy {
-    script "/usr/bin/pgrep -x haproxy"
+    script "/usr/bin/curl -sf -o /dev/null --max-time 1 http://127.0.0.1:{{ haproxy_health_port }}/healthz"
     interval {{ haproxy_keepalived_check_interval | default(3) }}
     fall {{ haproxy_keepalived_check_fall | default(2) }}
     rise {{ haproxy_keepalived_check_rise | default(2) }}

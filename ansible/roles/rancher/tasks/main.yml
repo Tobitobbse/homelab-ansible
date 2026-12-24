@@ -43,6 +43,37 @@
   register: _rancher_values
   diff: false
 
+- name: Read which Rancher chart runs
+  ansible.builtin.command:
+    argv:
+      - "{{ kubectl_bin | expanduser }}"
+      - "--namespace={{ rancher_namespace }}"
+      - get
+      - deployment
+      - rancher
+      - --ignore-not-found
+      - "--output=jsonpath={.metadata.labels.chart}"
+  environment:
+    KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+  register: _rancher_chart
+  check_mode: false
+  changed_when: false
+
+- name: Refuse to go back to an older Rancher
+  ansible.builtin.assert:
+    that: _rancher_live | length == 0 or _rancher_live is version(rancher_version, '<=')
+    fail_msg: >-
+      Rancher {{ _rancher_live }} runs and the pin says {{ rancher_version }}. Rancher cannot be downgraded with helm: the
+      data is already migrated. Restore the etcd snapshot from before the upgrade, then this
+      run finds the old version again and has nothing to do.
+    quiet: true
+  vars:
+    _rancher_live: "{{ _rancher_chart.stdout | regex_replace('^rancher-', '') }}"
+
+- name: Take and prove an etcd snapshot before a version jump
+  ansible.builtin.import_tasks: upgrade-snapshot.yml
+  when: _rancher_chart.stdout | length > 0 and _rancher_chart.stdout != 'rancher-' ~ rancher_version
+
 # The long timeout covers the chart's own certificates and webhook.
 - name: Install Rancher
   ansible.builtin.include_role:
@@ -52,8 +83,10 @@
     helm_release_chart: rancher
     helm_release_repo: "{{ rancher_repo }}"
     helm_release_version: "{{ rancher_version }}"
+    helm_release_crds: none
     helm_release_namespace: "{{ rancher_namespace }}"
     helm_release_values_file: "{{ helm_values_cluster_dir }}/rancher.yaml"
+    helm_release_values_template: values.yaml.j2
     helm_release_values_rendered_changed: "{{ _rancher_values is changed }}"
     helm_release_timeout: "15m"
 

@@ -36,8 +36,10 @@
     helm_release_chart: cloudnative-pg
     helm_release_repo: https://cloudnative-pg.github.io/charts
     helm_release_version: "{{ cloudnative_pg_chart_version }}"
+    helm_release_crds: none
     helm_release_namespace: "{{ cloudnative_pg_namespace }}"
     helm_release_values_file: "{{ helm_values_cluster_dir }}/cloudnative-pg.yaml"
+    helm_release_values_template: values.yaml.j2
     helm_release_values_rendered_changed: "{{ _cnpg_values is changed }}"
 
 # The operator serves a webhook for the Cluster kind; objects applied before it is up fail.

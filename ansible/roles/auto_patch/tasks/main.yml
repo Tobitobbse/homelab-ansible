@@ -118,17 +118,18 @@
 # Counting the series proves the whole path: unit, sandbox, script and output file.
 - name: Run the collector once, now, and read back what it wrote
   ansible.builtin.shell:
-    cmd: systemctl start patch-age.service && grep -c '^patch_age_' "{{ auto_patch_age_metrics_file }}"
+    cmd: >-
+      systemctl start patch-age.service && grep -c '^patch_age_' "{{ auto_patch_age_metrics_file }}"
   register: auto_patch_age_probe
   changed_when: false
   when: not ansible_check_mode
 
-- name: Fail unless all three series are in the file
+- name: Fail unless every series is in the file
   ansible.builtin.assert:
     that:
       - auto_patch_age_probe.stdout | trim == '3'
     fail_msg: >-
-      The patch-age collector did not write its three series ({{ auto_patch_age_probe.stdout | default('no output') }}).
+      The patch-age collector did not write its series ({{ auto_patch_age_probe.stdout | default('no output') }}).
       `systemctl status patch-age.service` on the host says why.
     quiet: true
   when: not ansible_check_mode

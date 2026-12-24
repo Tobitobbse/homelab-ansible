@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# roles/node_exporter: node_exporter with textfile collectors for installed packages and failed units. See the role's README.md.
+# roles/node_exporter: node_exporter with textfile collectors for installed packages, failed units and certificate expiry. See the role's README.md.
 import hashlib
 import io
 import os

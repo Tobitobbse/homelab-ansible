@@ -17,6 +17,9 @@ rke2_supervisor_port: 9345
 
 rke2_tls_sans: []
 rke2_disable: []
+
+# Network plugins in RKE2's own spelling, e.g. [multus, canal]. Empty keeps RKE2's default.
+rke2_cni: []
 rke2_taint_servers: true
 
 # Cron expression and number of local snapshots to keep.
@@ -27,5 +30,9 @@ rke2_kubeconfig_local_path: "{{ kubeconfig_path }}"
 rke2_kubeconfig_context: "{{ kubeconfig_context }}"
 
 rke2_server_audit_enabled: false
+
+# On adds the admission plugin that refuses Services with externalIPs, which let anyone who may create a Service
+# answer for an address of someone else.
+rke2_server_deny_external_ips: false
 rke2_audit_policy_path: "/etc/rancher/rke2/audit-policy.yaml"
 rke2_audit_log_path: "/var/lib/rancher/rke2/server/logs/audit.log"

@@ -23,6 +23,11 @@ defaults
     timeout client  {{ haproxy_timeout_client }}
     timeout server  {{ haproxy_timeout_server }}
 
+frontend health
+    bind 127.0.0.1:{{ haproxy_health_port }}
+    mode http
+    monitor-uri /healthz
+
 {% if haproxy_stats_enabled %}
 # Read-only stats page and the Prometheus endpoint (/metrics) on one port. It is served over TLS
 # only if a certificate file exists on the machine; until then plain http.

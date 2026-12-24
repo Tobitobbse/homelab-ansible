@@ -2,7 +2,7 @@
 
 # pvs lists the physical volume under the root volume group. Empty output means no LVM, and the plain-partition path further down applies.
 - name: Get LVM physical volume device path
-  ansible.builtin.command: pvs --noheadings -o pv_name
+  ansible.builtin.command: pvs --noheadings -o pv_name --select vg_name=ubuntu-vg
   register: _pv_device
   check_mode: false
   changed_when: false

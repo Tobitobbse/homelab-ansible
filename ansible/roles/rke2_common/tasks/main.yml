@@ -32,6 +32,22 @@
       (= 100 minus the eviction threshold), otherwise the clean-up starts after
       the eviction or the kubelet does not start. Nothing was written.
 
+- name: Refuse an unknown rke2_restart
+  ansible.builtin.assert:
+    that: rke2_restart in ['now', 'with_reboot']
+    quiet: true
+    fail_msg: "rke2_restart is '{{ rke2_restart }}', allowed are now and with_reboot. Nothing was written."
+
+- name: Ask for the restart if rke2 hangs in its start
+  ansible.builtin.command:
+    argv: [systemctl, is-active, "{{ 'rke2-server' if rke2_is_server else 'rke2-agent' }}"]
+  register: _rke2_start
+  check_mode: false
+  changed_when: _rke2_start.stdout | trim == 'activating'
+  failed_when: false
+  notify: Restart rke2 service
+  when: rke2_restart == 'now'
+
 # iSCSI and NFS client tools are what Longhorn volumes and NFS-backed volumes need on every node.
 - name: Install packages required by RKE2 and Longhorn
   ansible.builtin.apt:

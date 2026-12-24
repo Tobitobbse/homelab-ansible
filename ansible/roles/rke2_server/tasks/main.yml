@@ -63,6 +63,9 @@
     - not ansible_check_mode
     - not _rke2_binary.stat.exists
 
+- name: Say loudly when the pinned version is not the installed one
+  ansible.builtin.import_tasks: running-version.yml
+
 - name: Ensure the rke2-server service is enabled and running
   ansible.builtin.service:
     name: rke2-server
@@ -105,6 +108,21 @@
     KUBECONFIG: "{{ rke2_kubeconfig }}"
   changed_when: false
   when: not ansible_check_mode
+
+# RKE2 writes these manifests itself on every start; only their mode is tightened here.
+- name: Find the static pod manifests
+  ansible.builtin.find:
+    paths: /var/lib/rancher/rke2/agent/pod-manifests
+    patterns: "*.yaml"
+  register: _rke2_pod_manifests
+
+- name: Restrict the static pod manifests to 0600 (CIS 1.1.1, 1.1.3, 1.1.5)
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    mode: "0600"
+  loop: "{{ _rke2_pod_manifests.files }}"
+  loop_control:
+    label: "{{ item.path | basename }}"
 
 # Only the first server exports a kubeconfig; the API address in it is rewritten from loopback to the cluster's
 # configured address and the context gets a readable name.

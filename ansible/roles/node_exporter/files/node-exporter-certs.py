@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-# roles/node_exporter: node_exporter with textfile collectors for installed packages and failed units. See the role's README.md.
+# roles/node_exporter: node_exporter with textfile collectors for installed packages, failed units and certificate expiry. See the role's README.md.
 import calendar
 import os
+import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -9,6 +11,7 @@ import time
 OUT = os.environ.get("CERT_OUTPUT", "/var/lib/node_exporter/textfile_collector/certs.prom")
 BIN = os.environ.get("OPENSSL_BIN", "/usr/bin/openssl")
 FILES = [f for f in os.environ.get("CERT_FILES", "").split(":") if f]
+ENDPOINTS = ["tls://" + e for e in os.environ.get("CERT_ENDPOINTS", "").split(",") if e]
 MONTHS = {m: i for i, m in enumerate(["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], 1)}
 
 def esc(v):
@@ -16,8 +19,18 @@ def esc(v):
 
 def not_after(path):
     try:
-        p = subprocess.run([BIN, "x509", "-noout", "-enddate", "-in", path], capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.SubprocessError):
+        if path.startswith("tls://"):
+            host, port = path[6:].rsplit(":", 1)
+            host = host.strip("[]")
+            ctx = ssl.create_default_context()
+            ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+            with ctx.wrap_socket(socket.create_connection((host, int(port)), timeout=5), server_hostname=host) as s:
+                pem = ssl.DER_cert_to_PEM_cert(s.getpeercert(binary_form=True))
+            cmd, stdin = [BIN, "x509", "-noout", "-enddate"], pem
+        else:
+            cmd, stdin = [BIN, "x509", "-noout", "-enddate", "-in", path], None
+        p = subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=30)
+    except (OSError, ValueError, subprocess.SubprocessError):
         return None
     if p.returncode != 0:
         return None
@@ -45,10 +58,10 @@ def render(results, now):
     return "\n".join(out) + "\n"
 
 def main():
-    if not FILES:
-        print("node-exporter-certs: CERT_FILES is empty - nothing to read", file=sys.stderr)
+    if not FILES and not ENDPOINTS:
+        print("node-exporter-certs: CERT_FILES and CERT_ENDPOINTS are empty - nothing to read", file=sys.stderr)
         return 2
-    text = render([(f, not_after(f)) for f in FILES], int(time.time()))
+    text = render([(f, not_after(f)) for f in FILES + ENDPOINTS], int(time.time()))
     tmp = OUT + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         fh.write(text)

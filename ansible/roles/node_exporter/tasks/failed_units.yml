@@ -1,4 +1,4 @@
-# roles/node_exporter: node_exporter with textfile collectors for installed packages and failed units. See the role's README.md.
+# roles/node_exporter: node_exporter with textfile collectors for installed packages, failed units and certificate expiry. See the role's README.md.
 ---
 
 - name: Install the failed-units collector
@@ -25,10 +25,14 @@
       Type=oneshot
       ExecStart={{ node_exporter_failed_units_script }}
       Environment="FAILED_UNITS_OUTPUT={{ node_exporter_failed_units_metrics_file }}"
+      {% if node_exporter_failed_units_user %}
+      Environment="FAILED_UNITS_USER={{ node_exporter_failed_units_user }}"
+      BindReadOnlyPaths=-/run/user
+      {% endif %}
       User=root
       ProtectSystem=strict
       ReadWritePaths={{ node_exporter_failed_units_metrics_file | dirname }}
-      ProtectHome=true
+      ProtectHome={{ 'tmpfs' if node_exporter_failed_units_user else 'true' }}
       PrivateTmp=true
       NoNewPrivileges=true
       TimeoutStartSec=90
@@ -81,9 +85,14 @@
 # A collector that fails silently looks the same as a host without failed units.
 - name: Refuse to leave behind a collector that is blind
   ansible.builtin.assert:
-    that: "'node_systemd_failed_units_collector_success 1' in (_failed_units_prom.content | b64decode)"
+    that:
+      - "'node_systemd_failed_units_collector_success 1' in (_failed_units_prom.content | b64decode)"
+      - >-
+        not node_exporter_failed_units_user
+        or 'node_systemd_failed_units_collector_success{manager="user"} 1' in (_failed_units_prom.content | b64decode)
     quiet: true
     fail_msg: >-
       {{ node_exporter_failed_units_metrics_file }} on {{ inventory_hostname }} does not say
-      success 1: look at `systemctl status node-exporter-failed-units.service`.
+      success 1 for every manager it asks: look at `systemctl status node-exporter-failed-units.service`
+      (user units: is linger on for {{ node_exporter_failed_units_user | default('that account', true) }}?).
   when: not ansible_check_mode

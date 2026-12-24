@@ -4,7 +4,7 @@
 - name: Look for the rke2 unit
   ansible.builtin.command:
     argv: [systemctl, cat, "{{ 'rke2-server' if rke2_is_server else 'rke2-agent' }}"]
-  listen: Restart rke2 service
+  listen: [Restart rke2 service, Restart rke2-server, Restart rke2-agent]
   register: _rke2_unit
   check_mode: false
   changed_when: false
@@ -14,4 +14,29 @@
   ansible.builtin.service:
     name: "{{ 'rke2-server' if rke2_is_server else 'rke2-agent' }}"
     state: restarted
-  when: not (ansible_check_mode and _rke2_unit.rc != 0)
+  listen: [Restart rke2-server, Restart rke2-agent]
+  when:
+    - rke2_restart != 'with_reboot' or _rke2_unit.rc != 0
+    - not (ansible_check_mode and _rke2_unit.rc != 0)
+
+- name: Leave the rke2 restart to the next reboot (reason)
+  ansible.builtin.lineinfile:
+    path: /var/run/reboot-required.pkgs
+    line: rke2-config
+    create: true
+    owner: root
+    group: root
+    mode: "0644"
+  listen: [Restart rke2 service, Restart rke2-server, Restart rke2-agent]
+  when: rke2_restart == 'with_reboot'
+
+- name: Leave the rke2 restart to the next reboot (mark)
+  ansible.builtin.copy:
+    content: "*** System restart required ***\n"
+    dest: /var/run/reboot-required
+    force: false
+    owner: root
+    group: root
+    mode: "0644"
+  listen: [Restart rke2 service, Restart rke2-server, Restart rke2-agent]
+  when: rke2_restart == 'with_reboot'

@@ -45,6 +45,7 @@ loki:
     # Refuse samples older than a week: a shipper replaying a backlog cannot fill the volume with
     # logs that retention would delete at once.
     reject_old_samples_max_age: 168h
+    max_entries_limit_per_query: 5000
     retention_period: {{ loki_retention_hours }}h
     # A longer retention for matching streams; see loki_retention_login_idents.
     retention_stream:

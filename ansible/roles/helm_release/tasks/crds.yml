@@ -1,0 +1,62 @@
+# roles/helm_release: an idempotent helm upgrade --install that compares the deployed chart, version and values before it changes anything. See the role's README.md.
+
+# Helm creates the CRDs in a chart's `crds/` directory on the first install only and never upgrades them, so this file does,
+# before Helm runs. `helm_release_crds` decides: `apply`, `leave` (somebody else owns them, or
+# the subchart they belong to is switched off) or `none` (the chart ships none).
+- name: Read the CRDs {{ _helm_wanted }} ships in crds/
+  ansible.builtin.command:
+    argv: "{{ [_helm_template_argv[0], 'show', 'crds'] + _helm_template_argv[3:_helm_template_argv.index('--version') + 2] }}"
+  environment:
+    KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+  register: _helm_crds
+  check_mode: false
+  changed_when: false
+
+# Two line patterns instead of a YAML parser: PyYAML refuses a CRD that has the enum value `=`.
+- name: Name them
+  ansible.builtin.set_fact:
+    _helm_crds_count: "{{ _helm_crds.stdout_lines | select('match', '^kind: CustomResourceDefinition$') | list | length }}"
+    _helm_crds_names: >-
+      {{ _helm_crds.stdout_lines | select('match', '^  name: [a-z0-9.-]+$') | map('regex_replace', '^  name: ', 'crd/') | list }}
+
+- name: Stop if nobody decided who upgrades the CRDs of {{ helm_release_chart }}
+  ansible.builtin.assert:
+    that: helm_release_crds in ['apply', 'leave'] or (helm_release_crds == 'none' and _helm_crds_count | int == 0)
+    quiet: true
+    fail_msg: >-
+      {{ _helm_wanted }} ships {{ _helm_crds_count }} CRDs in crds/, and helm never upgrades those. Set
+      helm_release_crds in the calling role: "apply" (this role applies them before helm) or "leave" (somebody else
+      owns them, or they belong to a subchart that is switched off: `helm show crds` lists those too; with the reason next
+      to it). "none" is for a chart that ships no CRDs. Nothing was changed. (Now: "{{ helm_release_crds }}".)
+
+# In check mode only the comparison runs; the plan names the CRDs that differ.
+- name: Apply the CRDs before helm runs
+  when: helm_release_crds == 'apply'
+  block:
+    - name: Stop if the chart shows no CRDs, or not one name for each
+      ansible.builtin.assert:
+        that:
+          - _helm_crds_count | int > 0
+          - _helm_crds_names | length == _helm_crds_count | int
+          - "_helm_crds.stdout_lines | select('match', '^apiVersion: apiextensions[.]k8s[.]io/') | list | length == _helm_crds_count | int"
+        quiet: true
+        fail_msg: >-
+          helm_release_crds is "apply", but `helm show crds` of {{ _helm_wanted }} gave {{ _helm_crds_count }} CRDs and
+          {{ _helm_crds_names | length }} names. Has the chart moved its CRDs (into templates/, into a chart of their own)?
+          Helm was not run: the operator must not get ahead of its CRDs.
+
+    - name: Apply the CRDs of {{ _helm_wanted }} when they differ from the cluster
+      ansible.builtin.include_role:
+        name: kubectl_apply
+      vars:
+        kubectl_apply_label: "CRDs of {{ _helm_wanted }}"
+        kubectl_apply_manifest: "{{ _helm_crds.stdout | regex_replace('(?<!---\n)^(?=apiVersion: apiextensions[.]k8s[.]io/)', '---\n', multiline=True) }}"
+        kubectl_apply_field_manager: helm-release-crds
+
+    - name: Wait until the API server serves every one of them
+      ansible.builtin.command:
+        argv: "{{ [kubectl_bin | expanduser, 'wait', '--for=condition=Established', '--timeout=60s'] + _helm_crds_names }}"
+      environment:
+        KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+      changed_when: false
+      when: not ansible_check_mode

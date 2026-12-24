@@ -145,6 +145,13 @@ rancher_repo: "https://releases.rancher.com/server-charts/stable"
 rancher_replicas: 3
 rancher_tls_source: rancher
 rancher_admin_user: admin
+# The etcd snapshot before a Rancher version jump: a server of the cluster Rancher runs on, RKE2's own
+# paths, and where the control node keeps the copies.
+rancher_etcd_host: "<a server of the Rancher cluster>"
+rancher_etcd_snapshot_dir: /var/lib/rancher/rke2/server/db/snapshots
+rancher_rke2_bin: /usr/local/bin/rke2
+rancher_snapshot_copy_dir: "{{ '~/rancher-etcd' | expanduser }}"
+rancher_snapshot_copies: 5
 # Further clusters to attach to Rancher: [{name: ..., kubeconfig: ...}]. Empty: none.
 rancher_import_targets: []
 artifact_proxy_reader_enabled: false

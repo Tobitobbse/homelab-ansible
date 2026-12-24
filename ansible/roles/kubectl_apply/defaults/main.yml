@@ -10,6 +10,9 @@ kubectl_apply_manifest: ""
 # On for manifests that contain secrets: hides diffs and output.
 kubectl_apply_secret: false
 
+# The field manager of the server-side apply; `kubectl` is kubectl's own default.
+kubectl_apply_field_manager: kubectl
+
 # Helper that deletes unreferenced generated ConfigMaps; used with kustomizations only.
 kubectl_apply_prune_script: "{{ repo_root }}/scripts/k8s-prune-generated.py"
 

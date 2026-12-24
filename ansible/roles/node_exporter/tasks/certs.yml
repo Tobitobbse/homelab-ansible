@@ -1,4 +1,4 @@
-# roles/node_exporter: node_exporter with textfile collectors for installed packages and failed units. See the role's README.md.
+# roles/node_exporter: node_exporter with textfile collectors for installed packages, failed units and certificate expiry. See the role's README.md.
 ---
 
 - name: Install the certificate-end collector
@@ -24,6 +24,7 @@
       Type=oneshot
       ExecStart={{ node_exporter_certs_script }}
       Environment="CERT_FILES={{ node_exporter_certs_files | join(':') }}"
+      Environment="CERT_ENDPOINTS={{ node_exporter_certs_endpoints | join(',') }}"
       Environment="CERT_OUTPUT={{ node_exporter_certs_metrics_file }}"
       User=root
       ProtectSystem=strict
@@ -82,5 +83,5 @@
     quiet: true
     fail_msg: >-
       {{ node_exporter_certs_metrics_file }} on {{ inventory_hostname }} does not say success 1: one of
-      {{ node_exporter_certs_files | join(', ') }} is missing or not a certificate (read_ok 0 in the file names it).
+      {{ (node_exporter_certs_files + node_exporter_certs_endpoints) | join(', ') }} is missing or not answering or not a certificate (read_ok 0 in the file names it).
   when: not ansible_check_mode

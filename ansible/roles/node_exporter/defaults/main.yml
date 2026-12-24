@@ -1,4 +1,4 @@
-# roles/node_exporter: node_exporter with textfile collectors for installed packages and failed units. See the role's README.md.
+# roles/node_exporter: node_exporter with textfile collectors for installed packages, failed units and certificate expiry. See the role's README.md.
 
 # The release to install. It must have a checksum below: the archive is only accepted when its sha256 matches.
 node_exporter_version: ""
@@ -42,8 +42,13 @@ node_exporter_failed_units_enabled: true
 node_exporter_failed_units_script: /usr/local/sbin/node-exporter-failed-units
 node_exporter_failed_units_metrics_file: "{{ node_exporter_textfile_dir }}/failed_units.prom"
 node_exporter_failed_units_interval: 5min
+# Name an account to list the failed units of its user manager too (label manager="user"); that account needs linger.
+node_exporter_failed_units_user: ""
 
+# Certificate files, and TLS endpoints as host:port (an IPv6 address in brackets), whose end date is exported.
+# The collector is off while both lists are empty.
 node_exporter_certs_files: []
+node_exporter_certs_endpoints: []
 node_exporter_certs_script: /usr/local/sbin/node-exporter-certs
 node_exporter_certs_metrics_file: "{{ node_exporter_textfile_dir }}/certs.prom"
 node_exporter_certs_interval: 12h

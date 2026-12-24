@@ -111,7 +111,8 @@
 # Built as a list, never as a shell string, so values with spaces or quotes cannot change the command.
 - name: Build the helm command line
   ansible.builtin.set_fact:
-    _helm_argv: "{{ _base + _repo + _tail + _create_ns + _atomic + _values + _sets }}"
+    _helm_argv: "{{ _base + _repo + _tail + _create_ns + _atomic + _values + _sets + _post }}"
+    _helm_template_argv: "{{ [_base[0], 'template'] + _base[3:] + _repo + _tail + _sets + _post }}"
   vars:
     _helm_login: "{{ (artifact_proxy_enabled | bool) and (artifact_proxy_reader_enabled | bool) }}"
     _base:
@@ -135,31 +136,78 @@
     _atomic: "{{ ['--atomic'] if helm_release_wait else [] }}"
     _values: "{{ ['--values', helm_release_values_file] if helm_release_values_file | length > 0 else [] }}"
     _sets: "{{ helm_release_set | map('regex_replace', '^', '--set=') | list }}"
+    _post: "{{ ['--post-renderer', helm_release_post_renderer] if helm_release_post_renderer | length > 0 else [] }}"
 
 - name: Show the exact command (so you can reproduce it by hand)
   ansible.builtin.debug:
     msg: "{{ _helm_argv | join(' ') }}"
   when: _helm_needs_action | bool
 
-- name: Render the chart for the Pod Security check
-  ansible.builtin.command:
-    argv: "{{ [_helm_argv[0], 'template'] + _helm_argv[3:] | reject('in', ['--atomic', '--create-namespace']) | list }}"
-  environment:
-    KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+- name: Check the chart's pods against Pod Security before the upgrade
   when: _helm_needs_action | bool
-  register: _helm_rendered
-  changed_when: false
-  check_mode: false
+  vars:
+    _helm_psa_skip: >-
+      {{ ansible_check_mode and helm_release_values_file | length > 0
+         and helm_release_values_template | length == 0 and helm_release_values_rendered_changed | bool }}
+    _helm_psa_values: "{{ _helm_check_values.path if _helm_check_values.path is defined else helm_release_values_file }}"
+  block:
+    - name: Make a temporary file for the values of the dry run
+      ansible.builtin.tempfile:
+        suffix: .yaml
+      register: _helm_check_values
+      check_mode: false
+      changed_when: false
+      when: ansible_check_mode and helm_release_values_template | length > 0
 
-- name: Check the rendered pods against the namespace's Pod Security level
-  ansible.builtin.command:
-    argv: [python3, -I, "{{ repo_root }}/scripts/psa-check.py", --rendered, "{{ helm_release_namespace }}"]
-    stdin: "{{ _helm_rendered.stdout }}"
-  environment:
-    KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+    - name: Render the new values into it (renders only, nothing on the cluster)
+      ansible.builtin.template:
+        src: "{{ helm_release_values_template }}"
+        dest: "{{ _helm_check_values.path }}"
+        mode: "0600"
+      check_mode: false
+      changed_when: false
+      diff: false
+      when: _helm_check_values.path is defined
+
+    - name: Say what the dry run did not prove
+      ansible.builtin.debug:
+        msg: >-
+          check mode: values not rendered yet, PSA check runs in the real run
+          ({{ helm_release_name }}: the caller passes no helm_release_values_template)
+      when: _helm_psa_skip | bool
+
+    - name: Render the chart for the Pod Security check
+      ansible.builtin.command:
+        argv: "{{ _helm_template_argv + (['--values', _helm_psa_values] if _helm_psa_values | length > 0 else []) }}"
+      environment:
+        KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+      when: not (_helm_psa_skip | bool)
+      register: _helm_rendered
+      changed_when: false
+      check_mode: false
+
+    - name: Check the rendered pods against the namespace's Pod Security level
+      ansible.builtin.command:
+        argv: [python3, -I, "{{ repo_root }}/scripts/psa-check.py", --rendered, "{{ helm_release_namespace }}"]
+        stdin: "{{ _helm_rendered.stdout }}"
+      environment:
+        KUBECONFIG: "{{ target_kubeconfig | expanduser }}"
+      when: not (_helm_psa_skip | bool)
+      changed_when: false
+      check_mode: false
+  always:
+    - name: Remove the temporary values file
+      ansible.builtin.file:
+        path: "{{ _helm_check_values.path }}"
+        state: absent
+      check_mode: false
+      changed_when: false
+      diff: false
+      when: _helm_check_values.path is defined
+
+- name: Bring the chart's CRDs up to date before helm runs
+  ansible.builtin.include_tasks: crds.yml
   when: _helm_needs_action | bool
-  changed_when: false
-  check_mode: false
 
 # `--atomic` rolls a failed upgrade back when waiting is on.
 - name: Install or upgrade the release

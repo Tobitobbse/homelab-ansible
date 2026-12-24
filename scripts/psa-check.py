@@ -122,7 +122,7 @@ def main():
     bad = 0
     for o in items:
         ns = o["metadata"]["namespace"]
-        if ns not in levels or o["kind"] == "Job" and o["metadata"].get("ownerReferences"):
+        if ns not in levels or levels[ns] == "privileged" or o["kind"] == "Job" and o["metadata"].get("ownerReferences"):
             continue
         v = violations(templates(o), levels[ns])
         if v:

@@ -1,0 +1,95 @@
+# roles/rancher: Rancher through helm_release. See the role's README.md.
+- name: Look at the scheduled etcd snapshots (also under --check, it proves the way to the node)
+  ansible.builtin.find:
+    paths: "{{ rancher_etcd_snapshot_dir }}"
+    patterns: "etcd-snapshot-*"
+  delegate_to: "{{ rancher_etcd_host }}"
+  become: true
+  register: _rancher_scheduled
+
+- name: Stop without a scheduled snapshot to compare with
+  ansible.builtin.assert:
+    that: _rancher_scheduled.matched > 0
+    fail_msg: >-
+      No etcd-snapshot-* in {{ rancher_etcd_snapshot_dir }} on {{ rancher_etcd_host }}: there is nothing to measure a new
+      snapshot against, and the scheduled ones are missing. Rancher is not upgraded.
+    quiet: true
+
+- name: Name this snapshot
+  ansible.builtin.set_fact:
+    _rancher_snapshot: "pre-rancher-{{ rancher_version }}-{{ now(utc=true).strftime('%Y%m%dt%H%M%S') }}"
+
+- name: Take the snapshot on the node
+  ansible.builtin.command:
+    argv: ["{{ rancher_rke2_bin }}", etcd-snapshot, save, --name, "{{ _rancher_snapshot }}"]
+  delegate_to: "{{ rancher_etcd_host }}"
+  become: true
+  changed_when: true
+
+- name: Copy it to the control node and prove the copy
+  when: not ansible_check_mode
+  block:
+    - name: Find the file
+      ansible.builtin.find:
+        paths: "{{ rancher_etcd_snapshot_dir }}"
+        patterns: "{{ _rancher_snapshot }}-*"
+        get_checksum: true
+        checksum_algorithm: sha256
+      delegate_to: "{{ rancher_etcd_host }}"
+      become: true
+      register: _rancher_new
+
+    - name: Stop when the snapshot is not there exactly once
+      ansible.builtin.assert:
+        that: _rancher_new.matched == 1
+        fail_msg: "rke2 reported success, but {{ _rancher_new.matched }} files are called {{ _rancher_snapshot }}-*. Rancher is not upgraded."
+        quiet: true
+
+    - name: Directory for the copies
+      ansible.builtin.file:
+        path: "{{ rancher_snapshot_copy_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Fetch it
+      ansible.builtin.fetch:
+        src: "{{ _rancher_new.files[0].path }}"
+        dest: "{{ rancher_snapshot_copy_dir }}/"
+        flat: true
+      delegate_to: "{{ rancher_etcd_host }}"
+      become: true
+
+    - name: Only the owner reads it
+      ansible.builtin.file:
+        path: "{{ rancher_snapshot_copy_dir }}/{{ _rancher_new.files[0].path | basename }}"
+        mode: "0600"
+
+    - name: Read the copy back (checksum of the node, etcd's own checksum, amount)
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -I
+          - "{{ role_path }}/files/check-etcd-snapshot.py"
+          - "{{ rancher_snapshot_copy_dir }}/{{ _rancher_new.files[0].path | basename }}"
+          - "{{ _rancher_new.files[0].checksum }}"
+          - "{{ (_rancher_scheduled.files | sort(attribute='mtime') | last).size }}"
+      register: _rancher_proof
+      changed_when: false
+
+    - name: The way back
+      ansible.builtin.debug:
+        msg: "{{ _rancher_proof.stdout }} (on {{ rancher_etcd_host }}: {{ _rancher_new.files[0].path }})"
+
+    - name: List the copies
+      ansible.builtin.find:
+        paths: "{{ rancher_snapshot_copy_dir }}"
+        patterns: "pre-rancher-*"
+      register: _rancher_copies
+
+    - name: Drop the copies beyond the number to keep (only reached behind the proven new one)
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: "{{ (_rancher_copies.files | sort(attribute='mtime', reverse=true) | map(attribute='path') | list)[rancher_snapshot_copies | int :] }}"
+      loop_control:
+        label: "{{ item | basename }}"

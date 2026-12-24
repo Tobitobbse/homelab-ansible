@@ -1,6 +1,19 @@
 # roles/rke2_etcd_offsite: a copy of the RKE2 etcd snapshots off the cluster. See the role's README.md.
 ---
 
+# The bundle holds the cluster's CA keys: it never leaves the node unencrypted.
+- name: Refuse to run without the public key the bundles are encrypted to
+  ansible.builtin.assert:
+    that: rke2_etcd_offsite_age_recipient is match('^age1[02-9ac-hj-np-z]{58}$')
+    quiet: true
+    fail_msg: >-
+      rke2_etcd_offsite_age_recipient is not a public age key (it has {{ rke2_etcd_offsite_age_recipient | length }}
+      characters; age1 plus 58 are expected). The bundle holds the cluster's CA keys and never leaves the node
+      unencrypted. age-keygen makes the pair; the PUBLIC half goes into
+      the inventory, the private half (AGE-SECRET-KEY-...) into the password manager and nowhere
+      else. To run a playbook without this role: --skip-tags etcd_offsite.
+    success_msg: "bundles are encrypted to a public age key"
+
 # Read-only, so it also runs in check mode.
 - name: Check that this host runs an RKE2 server with local etcd snapshots
   ansible.builtin.stat:
@@ -14,7 +27,7 @@
     that: _offsite_snapdir.stat.exists
     fail_msg: >-
       {{ inventory_hostname }} has no /var/lib/rancher/rke2/server/db/snapshots. This role belongs on the RKE2
-      SERVER nodes in group rke2_servers only; a worker has neither etcd nor CA keys to copy.
+      SERVER nodes only; a worker has neither etcd nor CA keys to copy.
     success_msg: "etcd snapshot directory exists"
 
 # The age alert needs the metric. A copy that can stop without a series saying so is a silent failure.
@@ -25,12 +38,20 @@
       node_exporter_textfile_dir is not defined (inventory/<yours>/group_vars/all/vars.yml). Without it the age alert
       has no series and the copy could stop without a word.
 
-- name: Install the NFS client
+- name: Install the NFS client and age (both from the Ubuntu archive)
   ansible.builtin.apt:
-    name: nfs-common
+    name: [nfs-common, age]
     state: present
   environment:
     DEBIAN_FRONTEND: noninteractive
+
+# The pattern above misses a typo; the checksum inside the key does not, and only age computes it.
+- name: Let age accept the public key before a timer depends on it
+  ansible.builtin.command:
+    argv: [age, --encrypt, --recipient, "{{ rke2_etcd_offsite_age_recipient }}", --output, /dev/null]
+    stdin: ""
+  changed_when: false
+  when: not ansible_check_mode
 
 # Mount unit names are derived from the path; asking systemd avoids hand-escaping.
 - name: Ask systemd for the unit name of the mount point
